@@ -127,9 +127,7 @@ class WorktreeService(
             VfsUtil.markDirtyAndRefresh(true, true, true, wtPath.toFile())
             return
         }
-        val task = OpenProjectTask {
-            forceOpenInNewFrame = true
-        }
+        val task = OpenProjectTask.build().withForceOpenInNewFrame(true)
         coroutineScope.launch {
             ProjectUtil.openOrImportAsync(wtPath, task)
         }
