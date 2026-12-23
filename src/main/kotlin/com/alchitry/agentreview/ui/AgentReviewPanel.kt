@@ -63,7 +63,10 @@ import javax.swing.JPanel
 import javax.swing.JPopupMenu
 import javax.swing.JTable
 import javax.swing.ListSelectionModel
+import javax.swing.RowSorter
+import javax.swing.SortOrder
 import javax.swing.table.AbstractTableModel
+import javax.swing.table.TableRowSorter
 
 private enum class QueueFilter(val label: String) {
     READY("Ready"),
@@ -221,6 +224,15 @@ class AgentReviewPanel(
         refsTable.columnModel.getColumn(2).preferredWidth = 110
         refsTable.columnModel.getColumn(2).maxWidth = 140
         refsTable.columnModel.getColumn(3).preferredWidth = 340
+
+        val sorter = TableRowSorter(tableModel).apply {
+            setComparator(0, Comparator.comparingInt<ReviewState> { it.sortOrder })
+            setComparator(1, String.CASE_INSENSITIVE_ORDER)
+            setComparator(2, Comparator.comparingLong<TimestampCell> { it.epochSeconds })
+            setComparator(3, String.CASE_INSENSITIVE_ORDER)
+            sortKeys = listOf(RowSorter.SortKey(2, SortOrder.DESCENDING))
+        }
+        refsTable.rowSorter = sorter
 
         refsTable.selectionModel.addListSelectionListener { e ->
             if (!e.valueIsAdjusting) {
@@ -493,12 +505,16 @@ class AgentReviewPanel(
             return
         }
 
-        val idx = if (selectRefName != null) {
-            filtered.indexOfFirst { it.localRefName == selectRefName }.takeIf { it >= 0 } ?: 0
+        val viewIdx = if (selectRefName != null) {
+            val modelIdx = filtered.indexOfFirst { it.localRefName == selectRefName }
+            if (modelIdx >= 0) refsTable.convertRowIndexToView(modelIdx).takeIf { it >= 0 } ?: 0 else 0
         } else {
             0
         }
-        refsTable.setRowSelectionInterval(idx, idx)
+        if (refsTable.rowCount > 0) {
+            val clamped = viewIdx.coerceIn(0, refsTable.rowCount - 1)
+            refsTable.setRowSelectionInterval(clamped, clamped)
+        }
         updateQuickButtons()
     }
 
@@ -1153,6 +1169,14 @@ class AgentReviewPanel(
 
     // --- Table Model & Renderer ---
 
+    private data class TimestampCell(
+        val epochSeconds: Long,
+        val display: String,
+    ) : Comparable<TimestampCell> {
+        override fun compareTo(other: TimestampCell): Int = epochSeconds.compareTo(other.epochSeconds)
+        override fun toString(): String = display
+    }
+
     private class ReviewTableModel : AbstractTableModel() {
         private val columns = arrayOf("State", "Ref", "Updated", "Subject")
         private var rows: List<ReviewRef> = emptyList()
@@ -1189,7 +1213,7 @@ class AgentReviewPanel(
             return when (columnIndex) {
                 0 -> ref.state
                 1 -> ref.slug
-                2 -> ref.relativeDate
+                2 -> TimestampCell(ref.committerEpochSeconds, ref.relativeDate)
                 3 -> ref.subject
                 else -> ""
             }

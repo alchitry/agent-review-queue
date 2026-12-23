@@ -2,11 +2,11 @@ package com.alchitry.agentreview.model
 
 import java.nio.file.Path
 
-enum class ReviewState(val segment: String, val displayName: String) {
-    READY("ready", "Ready"),
-    WIP("wip", "WIP"),
-    REWORK("rework", "Rework"),
-    OTHER("", "Other");
+enum class ReviewState(val segment: String, val displayName: String, val sortOrder: Int) {
+    READY("ready", "Ready", 0),
+    WIP("wip", "WIP", 2),
+    REWORK("rework", "Rework", 1),
+    OTHER("", "Other", 3);
 
     companion object {
         fun fromSegment(segment: String): ReviewState =
