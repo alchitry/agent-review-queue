@@ -3,6 +3,7 @@ package com.alchitry.agentreview.service
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.process.CapturingProcessHandler
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Computable
 import git4idea.commands.Git
 import git4idea.commands.GitCommand
 import git4idea.commands.GitLineHandler
@@ -23,8 +24,9 @@ data class GitExecResult(
 
 /**
  * Runs Git commands using the IDE's configured Git executable.
- * Network commands (fetch, push) go through Git4Idea's [GitLineHandler] so
- * RustRover's SSH askpass and credential helpers work automatically.
+ * Network commands (fetch, push) go through Git4Idea's [Git.runCommand] with a
+ * [Computable] handler factory so RustRover's SSH askpass and credential retry
+ * loop work automatically.
  */
 object GitCliRunner {
 
@@ -32,16 +34,20 @@ object GitCliRunner {
         project: Project,
         workingDir: Path,
         command: GitCommand,
-        remoteUrl: String?,
+        remoteUrls: Collection<String>,
         args: List<String>,
     ): GitExecResult {
-        val handler = GitLineHandler(project, workingDir.toFile(), command)
-        if (!remoteUrl.isNullOrBlank()) {
-            handler.setUrl(remoteUrl)
-        }
-        handler.setSilent(false)
-        handler.addParameters(args)
-        val result = Git.getInstance().runCommand(handler)
+        val result = Git.getInstance().runCommand(
+            Computable {
+                val handler = GitLineHandler(project, workingDir.toFile(), command)
+                if (remoteUrls.isNotEmpty()) {
+                    handler.setUrls(remoteUrls)
+                }
+                handler.setSilent(false)
+                handler.addParameters(args)
+                handler
+            },
+        )
         return GitExecResult(
             exitCode = result.exitCode,
             stdout = result.output.joinToString("\n"),

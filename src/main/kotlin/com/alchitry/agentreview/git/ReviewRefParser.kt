@@ -72,7 +72,7 @@ object ReviewRefParser {
             "%(committerdate:relative)",
             "%(subject)",
             "%(body)",
-        ).joinToString("%x1f") + "%x1e"
+        ).joinToString("%1f") + "%1e"
 
     fun parseForEachRefOutput(
         output: String,

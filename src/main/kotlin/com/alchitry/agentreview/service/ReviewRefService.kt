@@ -28,8 +28,8 @@ class ReviewRefService(private val project: Project) {
         return repos.firstOrNull { it.root.path == basePath } ?: repos.first()
     }
 
-    fun remoteUrl(repo: GitRepository, remoteName: String = settings.state.remoteName): String? =
-        repo.remotes.firstOrNull { it.name == remoteName }?.firstUrl
+    fun remoteUrls(repo: GitRepository, remoteName: String = settings.state.remoteName): List<String> =
+        repo.remotes.firstOrNull { it.name == remoteName }?.urls ?: emptyList()
 
     fun ensureFetchRefspec(repo: GitRepository): GitExecResult {
         val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
@@ -62,7 +62,7 @@ class ReviewRefService(private val project: Project) {
             project = project,
             workingDir = rootPath,
             command = GitCommand.FETCH,
-            remoteUrl = remoteUrl(repo, remote),
+            remoteUrls = remoteUrls(repo, remote),
             args = listOf("--prune", remote, refspec),
         )
     }
@@ -89,9 +89,13 @@ class ReviewRefService(private val project: Project) {
     fun resolveBaseRef(repo: GitRepository): String {
         val rootPath = repo.root.toNioPath()
         val configured = settings.state.baseRef.trim()
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
         val candidates = buildList {
             if (configured.isNotEmpty()) add(configured)
-            val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+            repo.currentBranchName?.let { branch ->
+                add("$remote/$branch")
+            }
+            add("refs/remotes/$remote/HEAD")
             add("$remote/main")
             add("$remote/master")
             add("main")
@@ -160,7 +164,7 @@ class ReviewRefService(private val project: Project) {
             project = project,
             workingDir = rootPath,
             command = GitCommand.PUSH,
-            remoteUrl = remoteUrl(repo, remote),
+            remoteUrls = remoteUrls(repo, remote),
             args = listOf(remote, ":${ref.remoteRefName}"),
         )
         if (pushRes.success) {
@@ -181,7 +185,7 @@ class ReviewRefService(private val project: Project) {
             project = project,
             workingDir = rootPath,
             command = GitCommand.PUSH,
-            remoteUrl = remoteUrl(repo, remote),
+            remoteUrls = remoteUrls(repo, remote),
             args = listOf("--force", remote, "${ref.commitHash}:$targetRemoteRef", ":${ref.remoteRefName}"),
         )
         if (pushRes.success) {
@@ -208,7 +212,7 @@ class ReviewRefService(private val project: Project) {
             project = project,
             workingDir = rootPath,
             command = GitCommand.PUSH,
-            remoteUrl = remoteUrl(repo, remote),
+            remoteUrls = remoteUrls(repo, remote),
             args = pushArgs,
         )
         if (pushRes.success && deleteReviewRef) {
@@ -227,7 +231,7 @@ class ReviewRefService(private val project: Project) {
             project = project,
             workingDir = worktreePath,
             command = GitCommand.PUSH,
-            remoteUrl = remoteUrl(repo, remote),
+            remoteUrls = remoteUrls(repo, remote),
             args = listOf("--force", remote, "HEAD:${ref.remoteRefName}"),
         )
         if (pushRes.success) {

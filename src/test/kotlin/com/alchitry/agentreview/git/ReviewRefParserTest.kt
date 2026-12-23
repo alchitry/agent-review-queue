@@ -157,4 +157,62 @@ class ReviewRefParserTest {
         assertEquals("feat/usb-reconnect", ReviewRefParser.suggestBranchName("feat/usb reconnect!!"))
         assertEquals("agent-review", ReviewRefParser.suggestBranchName("///---"))
     }
+
+    @Test
+    fun `parses real git for-each-ref output end to end`() {
+        val tempDir = java.nio.file.Files.createTempDirectory("agent-review-git-test")
+        try {
+            fun runGit(vararg args: String): String {
+                val proc = ProcessBuilder(listOf("git") + args)
+                    .directory(tempDir.toFile())
+                    .redirectErrorStream(true)
+                    .start()
+                val out = proc.inputStream.bufferedReader().readText()
+                val exit = proc.waitFor()
+                assertEquals("git ${args.joinToString(" ")} failed:\n$out", 0, exit)
+                return out
+            }
+
+            runGit("init", "-b", "main")
+            runGit("config", "user.name", "Test Agent")
+            runGit("config", "user.email", "agent@example.com")
+            java.nio.file.Files.writeString(tempDir.resolve("README.md"), "hello\n")
+            runGit("add", "README.md")
+            runGit(
+                "commit",
+                "-m",
+                """
+                Add feature X
+
+                Detailed explanation.
+
+                Agent: worker-1
+                Checks-Passed: cargo test
+                Manual-Test: Open panel and verify list
+                """.trimIndent(),
+            )
+            runGit("update-ref", "refs/remotes/review/ready/feature-x", "HEAD")
+
+            val output = runGit(
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=${ReviewRefParser.buildForEachRefFormat()}",
+                "refs/remotes/review/",
+            )
+
+            val parsed = ReviewRefParser.parseForEachRefOutput(output, "refs/review/")
+            assertEquals(1, parsed.size)
+            val ref = parsed.single()
+            assertEquals(ReviewState.READY, ref.state)
+            assertEquals("feature-x", ref.slug)
+            assertEquals("Add feature X", ref.subject)
+            assertEquals("Test Agent", ref.authorName)
+            assertEquals("worker-1", ref.agentName)
+            assertEquals("cargo test", ref.checksPassed)
+            assertEquals("Open panel and verify list", ref.manualTest)
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
 }
+

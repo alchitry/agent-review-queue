@@ -322,7 +322,14 @@ class AgentReviewPanel(
         val repo = refService.primaryRepository()
         if (repo == null) {
             statusBarLabel.text = "No Git repository detected in this project."
+            if (fetchRemote) {
+                notify("No Git Repository", "No Git repository was detected for this project.", NotificationType.WARNING)
+            }
             return
+        }
+
+        if (fetchRemote) {
+            statusBarLabel.text = "Fetching review refs from ${settings.state.remoteName}..."
         }
 
         ProgressManager.getInstance().run(object : Task.Backgroundable(
@@ -341,13 +348,12 @@ class AgentReviewPanel(
                 }
                 val refs = refService.listReviewRefs(repo)
                 val wtStatus = worktreeService.inspectStatus(repo, refs)
-                AgentReviewPollingService.getInstance(project).notifyListeners(refs)
 
                 ApplicationManager.getApplication().invokeLater {
                     if (project.isDisposed) return@invokeLater
                     currentWorktreeStatus = wtStatus
-                    updateWorktreeStatusBar(wtStatus)
                     updateRefsList(refs)
+                    updateWorktreeStatusBar(wtStatus)
                     if (fetchError != null) {
                         notify("Fetch failed", fetchError, NotificationType.WARNING)
                     }
@@ -461,7 +467,9 @@ class AgentReviewPanel(
             else -> "ready"
         }
         val dirtySuffix = if (status.isDirty) " [DIRTY — uncommitted changes]" else ""
-        statusBarLabel.text = "Review worktree: ${status.path} • $stateText$dirtySuffix"
+        val readyCount = allRefs.count { it.state == ReviewState.READY }
+        val countSummary = "${readyCount} ready / ${allRefs.size} total"
+        statusBarLabel.text = "Refs: $countSummary • Review worktree: ${status.path} • $stateText$dirtySuffix"
     }
 
     private fun openDiffForSelected(initialFile: ChangedFile?) {
