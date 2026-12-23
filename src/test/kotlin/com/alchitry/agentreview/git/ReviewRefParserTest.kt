@@ -1,0 +1,160 @@
+package com.alchitry.agentreview.git
+
+import com.alchitry.agentreview.model.FileChangeStatus
+import com.alchitry.agentreview.model.ReviewState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ReviewRefParserTest {
+
+    @Test
+    fun `normalizes prefix and computes tracking refspec`() {
+        assertEquals("refs/review/", ReviewRefParser.normalizePrefix("refs/review"))
+        assertEquals("refs/review/", ReviewRefParser.normalizePrefix("review/"))
+        assertEquals("refs/review/", ReviewRefParser.normalizePrefix("  "))
+        assertEquals("refs/remotes/review/", ReviewRefParser.localTrackingPrefix("refs/review/"))
+        assertEquals("+refs/review/*:refs/remotes/review/*", ReviewRefParser.fetchRefspec("refs/review/"))
+    }
+
+    @Test
+    fun `parses for-each-ref records across states and nested slugs`() {
+        val f = ReviewRefParser.FIELD_SEP
+        val r = ReviewRefParser.RECORD_SEP
+        val body1 = """
+            Replaced blocking reconnect loop with exponential backoff.
+
+            Agent: worker-2
+            Checks-Passed: cargo test --workspace
+            Manual-Test: Unplug device mid-transfer and confirm recovery
+        """.trimIndent()
+
+        val output = buildString {
+            append(
+                listOf(
+                    "refs/remotes/review/ready/usb/reconnect-fix",
+                    "abcdef1234567890abcdef1234567890abcdef12",
+                    "abcdef1",
+                    "Agent Bot",
+                    "1766490000",
+                    "10 minutes ago",
+                    "Fix USB reconnect hang",
+                    body1,
+                ).joinToString(f),
+            )
+            append(r)
+            append('\n')
+            append(
+                listOf(
+                    "refs/remotes/review/wip/parser-cleanup",
+                    "1111111222222233333334444444555555566666",
+                    "1111111",
+                    "Agent Bot",
+                    "1766480000",
+                    "3 hours ago",
+                    "WIP: simplify lexer",
+                    "",
+                ).joinToString(f),
+            )
+            append(r)
+            append('\n')
+            append(
+                listOf(
+                    "refs/remotes/review/rework/tab-drag",
+                    "9999999888888877777776666666555555544444",
+                    "9999999",
+                    "Alice",
+                    "1766470000",
+                    "5 hours ago",
+                    "Address drag threshold feedback",
+                    "Just a plain body without trailers.",
+                ).joinToString(f),
+            )
+            append(r)
+        }
+
+        val refs = ReviewRefParser.parseForEachRefOutput(output, "refs/review/")
+        assertEquals(3, refs.size)
+
+        val first = refs[0]
+        assertEquals(ReviewState.READY, first.state)
+        assertEquals("usb/reconnect-fix", first.slug)
+        assertEquals("refs/review/ready/usb/reconnect-fix", first.remoteRefName)
+        assertEquals("worker-2", first.agentName)
+        assertEquals("cargo test --workspace", first.checksPassed)
+        assertEquals("Unplug device mid-transfer and confirm recovery", first.manualTest)
+
+        val second = refs[1]
+        assertEquals(ReviewState.WIP, second.state)
+        assertEquals("parser-cleanup", second.slug)
+        assertNull(second.checksPassed)
+
+        val third = refs[2]
+        assertEquals(ReviewState.REWORK, third.state)
+        assertEquals("tab-drag", third.slug)
+        assertTrue(third.trailers.isEmpty())
+    }
+
+    @Test
+    fun `parses continuation lines in git trailers`() {
+        val body = """
+            Summary paragraph.
+
+            Checks-Passed: cargo clippy --all-targets
+              && cargo test
+            Manual-Test: Open settings dialog
+        """.trimIndent()
+
+        val trailers = ReviewRefParser.parseTrailers(body)
+        assertEquals("cargo clippy --all-targets && cargo test", trailers["Checks-Passed"])
+        assertEquals("Open settings dialog", trailers["Manual-Test"])
+    }
+
+    @Test
+    fun `parses git diff name-status including renames and build warnings`() {
+        val diffOutput = """
+            M	src/main.rs
+            A	crates/core/build.rs
+            D	old_script.sh
+            R095	src/old_name.rs	src/new_name.rs
+            M	.cargo/config.toml
+        """.trimIndent()
+
+        val files = ReviewRefParser.parseNameStatusOutput(diffOutput)
+        assertEquals(5, files.size)
+
+        assertEquals(FileChangeStatus.MODIFIED, files[0].status)
+        assertEquals("src/main.rs", files[0].path)
+        assertFalse(files[0].isSensitiveBuildFile)
+
+        assertEquals(FileChangeStatus.ADDED, files[1].status)
+        assertTrue(files[1].isSensitiveBuildFile)
+
+        assertEquals(FileChangeStatus.DELETED, files[2].status)
+        assertTrue(files[2].isSensitiveBuildFile)
+
+        assertEquals(FileChangeStatus.RENAMED, files[3].status)
+        assertEquals("src/old_name.rs", files[3].oldPath)
+        assertEquals("src/new_name.rs", files[3].path)
+        assertEquals("src/old_name.rs → src/new_name.rs", files[3].displayPath)
+        assertFalse(files[3].isSensitiveBuildFile)
+
+        assertTrue(files[4].isSensitiveBuildFile)
+    }
+
+    @Test
+    fun `builds remote ref paths and sanitizes branch names`() {
+        assertEquals(
+            "refs/review/rework/fix-timeout",
+            ReviewRefParser.buildRemoteRefPath("refs/review/", ReviewState.REWORK, "fix-timeout"),
+        )
+        assertEquals(
+            "refs/review/custom-item",
+            ReviewRefParser.buildRemoteRefPath("refs/review", ReviewState.OTHER, "/custom-item/"),
+        )
+        assertEquals("feat/usb-reconnect", ReviewRefParser.suggestBranchName("feat/usb reconnect!!"))
+        assertEquals("agent-review", ReviewRefParser.suggestBranchName("///---"))
+    }
+}

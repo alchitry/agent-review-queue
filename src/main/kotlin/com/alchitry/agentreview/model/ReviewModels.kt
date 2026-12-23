@@ -1,0 +1,84 @@
+package com.alchitry.agentreview.model
+
+import java.nio.file.Path
+
+enum class ReviewState(val segment: String, val displayName: String) {
+    READY("ready", "Ready"),
+    WIP("wip", "WIP"),
+    REWORK("rework", "Rework"),
+    OTHER("", "Other");
+
+    companion object {
+        fun fromSegment(segment: String): ReviewState =
+            entries.firstOrNull { it.segment.isNotEmpty() && it.segment.equals(segment, ignoreCase = true) } ?: OTHER
+    }
+}
+
+data class ReviewRef(
+    val localRefName: String,
+    val remoteRefName: String,
+    val relativePath: String,
+    val slug: String,
+    val state: ReviewState,
+    val commitHash: String,
+    val shortHash: String,
+    val authorName: String,
+    val committerEpochSeconds: Long,
+    val relativeDate: String,
+    val subject: String,
+    val body: String,
+    val trailers: Map<String, String> = emptyMap(),
+) {
+    fun trailer(name: String): String? =
+        trailers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+
+    val checksPassed: String? get() = trailer("Checks-Passed")
+    val manualTest: String? get() = trailer("Manual-Test")
+    val agentName: String? get() = trailer("Agent")
+}
+
+enum class FileChangeStatus(val code: String, val label: String) {
+    ADDED("A", "Added"),
+    MODIFIED("M", "Modified"),
+    DELETED("D", "Deleted"),
+    RENAMED("R", "Renamed"),
+    COPIED("C", "Copied"),
+    TYPE_CHANGED("T", "Type Changed"),
+    UNKNOWN("?", "Changed");
+
+    companion object {
+        fun fromGitCode(raw: String): FileChangeStatus {
+            val first = raw.firstOrNull()?.uppercaseChar()?.toString() ?: return UNKNOWN
+            return entries.firstOrNull { it.code == first } ?: UNKNOWN
+        }
+    }
+}
+
+data class ChangedFile(
+    val status: FileChangeStatus,
+    val path: String,
+    val oldPath: String? = null,
+    val isSensitiveBuildFile: Boolean = false,
+) {
+    val displayPath: String
+        get() = if (oldPath != null && oldPath != path) "$oldPath → $path" else path
+}
+
+data class ReviewDetails(
+    val ref: ReviewRef,
+    val baseRef: String,
+    val mergeBaseSha: String?,
+    val shortStat: String,
+    val files: List<ChangedFile>,
+) {
+    val sensitiveFiles: List<ChangedFile>
+        get() = files.filter { it.isSensitiveBuildFile }
+}
+
+data class WorktreeStatus(
+    val path: Path,
+    val exists: Boolean,
+    val currentSha: String?,
+    val matchedRef: ReviewRef?,
+    val isDirty: Boolean,
+)

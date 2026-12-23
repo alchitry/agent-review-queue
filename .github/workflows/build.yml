@@ -1,0 +1,30 @@
+name: Build & Test Plugin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run tests and build plugin
+        run: ./gradlew test buildPlugin
+
+      - name: Upload plugin archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-review-queue-plugin
+          path: build/distributions/*.zip

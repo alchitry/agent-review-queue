@@ -1,0 +1,30 @@
+<idea-plugin>
+    <id>com.alchitry.agentreview</id>
+    <name>Agent Review Queue</name>
+    <vendor url="https://github.com/alchitry/agent-review-queue">Alchitry</vendor>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>Git4Idea</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <toolWindow
+                id="Agent Review"
+                anchor="bottom"
+                icon="AllIcons.Vcs.Patch"
+                factoryClass="com.alchitry.agentreview.ui.AgentReviewToolWindowFactory"/>
+
+        <projectConfigurable
+                parentId="tools"
+                instance="com.alchitry.agentreview.settings.AgentReviewConfigurable"
+                id="com.alchitry.agentreview.settings"
+                displayName="Agent Review Queue"/>
+
+        <notificationGroup
+                id="Agent Review Queue"
+                displayType="BALLOON"
+                isLogByDefault="true"/>
+
+        <postStartupActivity
+                implementation="com.alchitry.agentreview.service.AgentReviewStartupActivity"/>
+    </extensions>
+</idea-plugin>

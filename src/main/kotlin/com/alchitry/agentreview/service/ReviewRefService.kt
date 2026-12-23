@@ -1,0 +1,242 @@
+package com.alchitry.agentreview.service
+
+import com.alchitry.agentreview.git.ReviewRefParser
+import com.alchitry.agentreview.model.ReviewDetails
+import com.alchitry.agentreview.model.ReviewRef
+import com.alchitry.agentreview.model.ReviewState
+import com.alchitry.agentreview.settings.AgentReviewSettings
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
+import com.intellij.openapi.project.Project
+import git4idea.commands.GitCommand
+import git4idea.repo.GitRepository
+import git4idea.repo.GitRepositoryManager
+import java.nio.file.Path
+
+@Service(Service.Level.PROJECT)
+class ReviewRefService(private val project: Project) {
+
+    private val settings get() = AgentReviewSettings.getInstance(project)
+
+    fun repositories(): List<GitRepository> =
+        GitRepositoryManager.getInstance(project).repositories
+
+    fun primaryRepository(): GitRepository? {
+        val repos = repositories()
+        if (repos.isEmpty()) return null
+        val basePath = project.basePath
+        return repos.firstOrNull { it.root.path == basePath } ?: repos.first()
+    }
+
+    fun remoteUrl(repo: GitRepository, remoteName: String = settings.state.remoteName): String? =
+        repo.remotes.firstOrNull { it.name == remoteName }?.firstUrl
+
+    fun ensureFetchRefspec(repo: GitRepository): GitExecResult {
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+        val expected = ReviewRefParser.fetchRefspec(settings.normalizedRefPrefix)
+        val rootPath = repo.root.toNioPath()
+
+        val existing = GitCliRunner.runLocal(
+            project,
+            rootPath,
+            listOf("config", "--get-all", "remote.$remote.fetch"),
+        )
+        if (existing.success && existing.stdout.lines().any { it.trim() == expected }) {
+            return existing
+        }
+
+        return GitCliRunner.runLocal(
+            project,
+            rootPath,
+            listOf("config", "--add", "remote.$remote.fetch", expected),
+        )
+    }
+
+    fun fetchReviewRefs(repo: GitRepository): GitExecResult {
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+        val refspec = ReviewRefParser.fetchRefspec(settings.normalizedRefPrefix)
+        val rootPath = repo.root.toNioPath()
+
+        // Fetch the custom ref namespace with --prune so deleted remote refs are removed locally.
+        return GitCliRunner.runNetworkCommand(
+            project = project,
+            workingDir = rootPath,
+            command = GitCommand.FETCH,
+            remoteUrl = remoteUrl(repo, remote),
+            args = listOf("--prune", remote, refspec),
+        )
+    }
+
+    fun listReviewRefs(repo: GitRepository): List<ReviewRef> {
+        val remotePrefix = settings.normalizedRefPrefix
+        val localPrefix = ReviewRefParser.localTrackingPrefix(remotePrefix)
+        val rootPath = repo.root.toNioPath()
+
+        val result = GitCliRunner.runLocal(
+            project,
+            rootPath,
+            listOf(
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=${ReviewRefParser.buildForEachRefFormat()}",
+                localPrefix,
+            ),
+        )
+        if (!result.success) return emptyList()
+        return ReviewRefParser.parseForEachRefOutput(result.stdout, remotePrefix, localPrefix)
+    }
+
+    fun resolveBaseRef(repo: GitRepository): String {
+        val rootPath = repo.root.toNioPath()
+        val configured = settings.state.baseRef.trim()
+        val candidates = buildList {
+            if (configured.isNotEmpty()) add(configured)
+            val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+            add("$remote/main")
+            add("$remote/master")
+            add("main")
+            add("master")
+            add("HEAD")
+        }.distinct()
+
+        for (candidate in candidates) {
+            val check = GitCliRunner.runLocal(
+                project,
+                rootPath,
+                listOf("rev-parse", "--verify", "--quiet", candidate),
+            )
+            if (check.success) return candidate
+        }
+        return "HEAD"
+    }
+
+    fun loadDetails(repo: GitRepository, ref: ReviewRef): ReviewDetails {
+        val rootPath = repo.root.toNioPath()
+        val baseRef = resolveBaseRef(repo)
+
+        val mergeBaseRes = GitCliRunner.runLocal(
+            project,
+            rootPath,
+            listOf("merge-base", baseRef, ref.commitHash),
+        )
+        val mergeBase = mergeBaseRes.stdout.trim().takeIf { mergeBaseRes.success && it.isNotEmpty() }
+        val diffRange = if (mergeBase != null) "$mergeBase..${ref.commitHash}" else "$baseRef...${ref.commitHash}"
+
+        val statRes = GitCliRunner.runLocal(
+            project,
+            rootPath,
+            listOf("diff", "--shortstat", diffRange),
+        )
+        val filesRes = GitCliRunner.runLocal(
+            project,
+            rootPath,
+            listOf("diff", "--name-status", "-M", diffRange),
+        )
+
+        val files = if (filesRes.success) ReviewRefParser.parseNameStatusOutput(filesRes.stdout) else emptyList()
+        return ReviewDetails(
+            ref = ref,
+            baseRef = baseRef,
+            mergeBaseSha = mergeBase,
+            shortStat = statRes.stdout.trim(),
+            files = files,
+        )
+    }
+
+    fun readFileAtRevision(repo: GitRepository, revision: String, filePath: String): String? {
+        val rootPath = repo.root.toNioPath()
+        val res = GitCliRunner.runLocal(
+            project,
+            rootPath,
+            listOf("show", "$revision:$filePath"),
+        )
+        return if (res.success) res.stdout else null
+    }
+
+    fun deleteRemoteRef(repo: GitRepository, ref: ReviewRef): GitExecResult {
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+        val rootPath = repo.root.toNioPath()
+        val pushRes = GitCliRunner.runNetworkCommand(
+            project = project,
+            workingDir = rootPath,
+            command = GitCommand.PUSH,
+            remoteUrl = remoteUrl(repo, remote),
+            args = listOf(remote, ":${ref.remoteRefName}"),
+        )
+        if (pushRes.success) {
+            GitCliRunner.runLocal(project, rootPath, listOf("update-ref", "-d", ref.localRefName))
+        }
+        return pushRes
+    }
+
+    fun moveRefState(repo: GitRepository, ref: ReviewRef, newState: ReviewState): GitExecResult {
+        if (ref.state == newState) {
+            return GitExecResult(0, "", "")
+        }
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+        val rootPath = repo.root.toNioPath()
+        val targetRemoteRef = ReviewRefParser.buildRemoteRefPath(settings.normalizedRefPrefix, newState, ref.slug)
+
+        val pushRes = GitCliRunner.runNetworkCommand(
+            project = project,
+            workingDir = rootPath,
+            command = GitCommand.PUSH,
+            remoteUrl = remoteUrl(repo, remote),
+            args = listOf("--force", remote, "${ref.commitHash}:$targetRemoteRef", ":${ref.remoteRefName}"),
+        )
+        if (pushRes.success) {
+            fetchReviewRefs(repo)
+        }
+        return pushRes
+    }
+
+    fun promoteToBranch(
+        repo: GitRepository,
+        ref: ReviewRef,
+        branchName: String,
+        deleteReviewRef: Boolean = settings.state.deleteRefAfterPromote,
+    ): GitExecResult {
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+        val rootPath = repo.root.toNioPath()
+        val cleanBranch = branchName.trim().removePrefix("refs/heads/")
+        val pushArgs = mutableListOf(remote, "${ref.commitHash}:refs/heads/$cleanBranch")
+        if (deleteReviewRef) {
+            pushArgs.add(":${ref.remoteRefName}")
+        }
+
+        val pushRes = GitCliRunner.runNetworkCommand(
+            project = project,
+            workingDir = rootPath,
+            command = GitCommand.PUSH,
+            remoteUrl = remoteUrl(repo, remote),
+            args = pushArgs,
+        )
+        if (pushRes.success && deleteReviewRef) {
+            GitCliRunner.runLocal(project, rootPath, listOf("update-ref", "-d", ref.localRefName))
+        }
+        return pushRes
+    }
+
+    fun pushWorktreeHeadToRef(
+        repo: GitRepository,
+        worktreePath: Path,
+        ref: ReviewRef,
+    ): GitExecResult {
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+        val pushRes = GitCliRunner.runNetworkCommand(
+            project = project,
+            workingDir = worktreePath,
+            command = GitCommand.PUSH,
+            remoteUrl = remoteUrl(repo, remote),
+            args = listOf("--force", remote, "HEAD:${ref.remoteRefName}"),
+        )
+        if (pushRes.success) {
+            fetchReviewRefs(repo)
+        }
+        return pushRes
+    }
+
+    companion object {
+        fun getInstance(project: Project): ReviewRefService = project.service()
+    }
+}

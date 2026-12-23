@@ -1,0 +1,72 @@
+# Agent Review Queue (RustRover / JetBrains Plugin)
+
+Review code produced by remote AI coding agents directly in **RustRover** (and other JetBrains IDEs with `Git4Idea`) **without clogging up GitHub** with draft PRs, branch sprawl, or unnecessary CI runs.
+
+Instead of pushing normal branches (`refs/heads/*`), remote agents push to custom Git refs under `refs/review/*`. GitHub stores those commits silently—no branch UI clutter, no PR notifications, no branch-push CI triggers—while this plugin gives you a native review inbox, side-by-side diff preview, and a persistent Git worktree runner right inside your IDE.
+
+## Features
+
+- **Agent Review Tool Window:** Automatically fetches and prunes `refs/review/*` into `refs/remotes/review/*` using your IDE's configured Git executable, SSH keys, and credential helpers.
+- **State-Aware Queue:** Filter by `ready/`, `wip/`, `rework/`, or view all states, sorted newest-first.
+- **Native Diff Before Checkout:** Inspect all changed files in JetBrains' native Diff Viewer (`origin/main...<ref>`) before checking out any code or triggering a Cargo reload.
+- **Build/Script Change Warnings:** Automatically flags modified build files (`Cargo.toml`, `build.rs`, `.cargo/config.toml`, `Makefile`, `*.sh`, `.github/workflows/*`, etc.) before you run agent code locally.
+- **Persistent Review Worktree:** Checks out any review ref into a dedicated worktree (default `../<repo>-review`) so your main checkout, Cargo `target/`, and RustRover index remain untouched. Open it in a second IDE window or run `cargo test` / `cargo run` directly from the tool window.
+- **One-Click Triage:**
+  - **Promote to Branch:** Push the reviewed commit to a normal `refs/heads/<branch>` and optionally clean up the review ref.
+  - **Request Rework / Mark Ready:** Move refs between `ready/` and `rework/`.
+  - **Push Worktree Tweaks Back:** Push local commits made in the review worktree back to the same `refs/review/...` ref so the remote agent can pick them up.
+  - **Discard:** Delete the remote review ref and prune locally.
+- **Desktop Notifications:** Optional IDE balloon notifications when new or updated `ready/*` refs arrive during background polling.
+
+## Remote Agent Convention
+
+Drop this snippet into your repository's `AGENTS.md` (or agent instructions) so remote agents publish straight into your review queue:
+
+```markdown
+## Publishing Work for Desktop Review
+When your task is ready for human desktop review, do NOT open a PR or push to `refs/heads/*`.
+Instead:
+1. Run all local checks/tests and commit your changes.
+2. Include these trailers at the end of your tip commit message:
+   - `Agent: <agent-name>`
+   - `Checks-Passed: <commands you ran>`
+   - `Manual-Test: <short instructions for what to verify on desktop>`
+3. Push to a custom review ref:
+   `git push -f origin HEAD:refs/review/ready/<short-task-slug>`
+   (Use `refs/review/wip/<slug>` while work is still in progress.)
+```
+
+## Building & Installing
+
+Requires **JDK 21**.
+
+```bash
+# Build installable plugin ZIP (build/distributions/agent-review-queue-*.zip)
+./gradlew buildPlugin
+
+# Run unit tests
+./gradlew test
+
+# Launch a sandboxed RustRover instance with the plugin loaded
+./gradlew runIde
+```
+
+To install the built plugin in RustRover:
+1. Open **Settings → Plugins → ⚙️ → Install Plugin from Disk...**
+2. Select `build/distributions/agent-review-queue-0.1.0.zip`.
+3. Restart RustRover and open the **Agent Review** tool window at the bottom.
+
+## Settings
+
+Configure per-project options under **Settings → Tools → Agent Review Queue**:
+
+| Setting | Default | Description |
+| :--- | :--- | :--- |
+| Remote name | `origin` | Git remote hosting custom review refs |
+| Ref prefix | `refs/review/` | Custom Git ref namespace |
+| Diff base ref | `origin/main` | Base ref for diff previews (auto-falls back to `origin/master`, `main`, `master`, `HEAD`) |
+| Worktree directory | *(empty)* | Custom path, or leave empty for `../<repo-name>-review` |
+| Quick run/test command | `cargo test` | Default command executed inside the review worktree |
+| Auto-fetch interval | `60` sec | Background polling cadence (`0` disables auto-polling) |
+| Notify on `ready/*` updates | `true` | Show IDE balloon notifications for new/updated ready refs |
+| Delete ref after promote | `true` | Automatically remove remote `refs/review/...` after promoting to a branch |
