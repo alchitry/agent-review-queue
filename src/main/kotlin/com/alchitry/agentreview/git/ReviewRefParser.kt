@@ -281,4 +281,40 @@ object ReviewRefParser {
             append("When updated and verified, push back with: `git push -f $cleanRemote HEAD:$readyRef :$reworkRef`")
         }
     }
+
+    fun buildBatchIntegratorPrompt(
+        remoteName: String,
+        remotePrefix: String,
+        baseRef: String,
+        batchSlug: String,
+        refs: List<ReviewRef>,
+    ): String {
+        val cleanRemote = remoteName.trim().ifEmpty { "origin" }
+        val cleanSlug = suggestBranchName(batchSlug).ifEmpty { "batch" }
+        val targetReadyRef = buildRemoteRefPath(remotePrefix, ReviewState.READY, cleanSlug)
+        val cleanBase = baseRef.trim().ifEmpty { "$cleanRemote/main" }
+        val fetchRefs = refs.joinToString(" ") { it.remoteRefName }
+
+        return buildString {
+            appendLine("Please integrate the following ${refs.size} approved review ref(s) onto `$cleanBase` into a single verified batch:")
+            appendLine()
+            for (ref in refs) {
+                appendLine("- `${ref.remoteRefName}` (`${ref.shortHash}`) — ${ref.subject}")
+            }
+            appendLine()
+            appendLine("Steps:")
+            appendLine("1. Fetch base and all approved refs:")
+            appendLine("   `git fetch $cleanRemote && git fetch $cleanRemote $fetchRefs`")
+            appendLine("2. Create a clean integration checkout starting from `$cleanBase`:")
+            appendLine("   `git checkout --detach $cleanBase`")
+            appendLine("3. Merge (or cherry-pick) each approved commit in order, resolving any conflicts cleanly:")
+            for (ref in refs) {
+                appendLine("   - `git merge --no-ff ${ref.commitHash} -m \"Merge ${ref.slug}: ${ref.subject.replace("\"", "'")}\"`")
+            }
+            appendLine("4. Run all formatting, lint, and test checks for the repository.")
+            appendLine("5. Push the integrated result for final desktop smoke testing:")
+            appendLine("   `git push -f $cleanRemote HEAD:$targetReadyRef`")
+            append("   (Do not delete the individual `approved/*` refs yet so they remain easy to reference until the batch PR is merged.)")
+        }
+    }
 }

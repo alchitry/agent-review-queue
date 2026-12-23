@@ -70,14 +70,16 @@ import javax.swing.table.TableRowSorter
 
 private enum class QueueFilter(val label: String) {
     READY("Ready"),
-    ALL("All States"),
+    APPROVED("Approved"),
     REWORK("Rework"),
-    WIP("WIP");
+    WIP("WIP"),
+    ALL("All States");
 
     override fun toString(): String = label
 
     fun matches(ref: ReviewRef): Boolean = when (this) {
         READY -> ref.state == ReviewState.READY
+        APPROVED -> ref.state == ReviewState.APPROVED
         ALL -> true
         WIP -> ref.state == ReviewState.WIP
         REWORK -> ref.state == ReviewState.REWORK
@@ -107,6 +109,13 @@ class AgentReviewPanel(
         font = font.deriveFont(Font.BOLD, font.size2D + 1f)
     }
     private val headerMetaLabel = JBLabel("")
+    private val approvedBanner = JBLabel("Approved — queued for batch integration").apply {
+        isOpaque = true
+        background = JBColor(0xD1E7DD, 0x103B2A)
+        foreground = JBColor(0x0F5132, 0x86EFAC)
+        border = JBUI.Borders.empty(6, 8)
+        isVisible = false
+    }
     private val reworkBanner = JBLabel("").apply {
         isOpaque = true
         background = JBColor(0xFFE8CC, 0x4A2500)
@@ -143,14 +152,22 @@ class AgentReviewPanel(
     private val runCommandButton = JButton("Run Command", AllIcons.Actions.Execute).apply {
         addActionListener { runConfiguredCommand() }
     }
+    private val approveButton = JButton("Approve", AllIcons.Actions.Checked).apply {
+        addActionListener { moveSelectedToState(ReviewState.APPROVED) }
+    }
     private val reworkButton = JButton("Needs Rework...", AllIcons.Actions.Undo).apply {
         addActionListener { requestReworkForSelected() }
     }
-    private val markReadyButton = JButton("Mark Ready", AllIcons.Actions.Checked).apply {
+    private val markReadyButton = JButton("Mark Ready", AllIcons.Actions.Forward).apply {
         addActionListener { moveSelectedToState(ReviewState.READY) }
     }
     private val promoteButton = JButton("Promote...", AllIcons.Vcs.Push).apply {
         addActionListener { promoteSelectedToBranch() }
+    }
+    private val integrateApprovedButton = JButton("Integrate Approved (0)...", AllIcons.Vcs.Merge).apply {
+        toolTipText = "Copy an integrator prompt or merge all approved refs into a single batch branch"
+        isEnabled = false
+        addActionListener { openBatchIntegrateDialog() }
     }
 
     private val filterCombo = ComboBox(QueueFilter.entries.toTypedArray()).apply {
@@ -188,9 +205,10 @@ class AgentReviewPanel(
             add(OpenWorktreeWindowAction())
             add(RunCommandAction())
             addSeparator()
-            add(PromoteBranchAction())
+            add(MoveStateAction(ReviewState.APPROVED, "Approve", AllIcons.Actions.Checked))
             add(RequestReworkAction())
-            add(MoveStateAction(ReviewState.READY, "Mark Ready", AllIcons.Actions.Checked))
+            add(MoveStateAction(ReviewState.READY, "Mark Ready", AllIcons.Actions.Forward))
+            add(PromoteBranchAction())
             add(PushWorktreeBackAction())
             add(DiscardRefAction())
             addSeparator()
@@ -205,6 +223,7 @@ class AgentReviewPanel(
         val toolbarWrapper = JBPanel<JBPanel<*>>(BorderLayout()).apply {
             add(actionToolbar.component, BorderLayout.CENTER)
             val rightPanel = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.RIGHT, 6, 2)).apply {
+                add(integrateApprovedButton)
                 add(JBLabel("Filter:"))
                 add(filterCombo)
             }
@@ -278,12 +297,23 @@ class AgentReviewPanel(
                 addActionListener { checkoutSelectedInWorktree(force = false, openWindowAfter = true) }
             })
             addSeparator()
+            if (ref.state != ReviewState.APPROVED) {
+                add(JMenuItem("Approve (Queue for Batch Merge)", AllIcons.Actions.Checked).apply {
+                    addActionListener { moveSelectedToState(ReviewState.APPROVED) }
+                })
+            }
             add(JMenuItem("Mark as Needs Rework...", AllIcons.Actions.Undo).apply {
                 addActionListener { requestReworkForSelected() }
             })
             if (ref.state != ReviewState.READY) {
-                add(JMenuItem("Mark Ready", AllIcons.Actions.Checked).apply {
+                add(JMenuItem("Mark Ready", AllIcons.Actions.Forward).apply {
                     addActionListener { moveSelectedToState(ReviewState.READY) }
+                })
+            }
+            val approvedCount = allRefs.count { it.state == ReviewState.APPROVED }
+            if (approvedCount > 0) {
+                add(JMenuItem("Integrate Approved ($approvedCount)...", AllIcons.Vcs.Merge).apply {
+                    addActionListener { openBatchIntegrateDialog() }
                 })
             }
             add(JMenuItem("Promote to Branch...", AllIcons.Vcs.Push).apply {
@@ -356,6 +386,7 @@ class AgentReviewPanel(
     private fun buildLayout() {
         val bannersPanel = JBPanel<JBPanel<*>>().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            add(approvedBanner)
             add(reworkBanner)
             add(warningBanner)
         }
@@ -372,6 +403,7 @@ class AgentReviewPanel(
             add(checkoutButton)
             add(openWindowButton)
             add(runCommandButton)
+            add(approveButton)
             add(reworkButton)
             add(markReadyButton)
             add(promoteButton)
@@ -416,15 +448,22 @@ class AgentReviewPanel(
     private fun updateQuickButtons() {
         val ref = selectedRef()
         val hasRef = ref != null
+        val approvedCount = allRefs.count { it.state == ReviewState.APPROVED }
+
         diffButton.isEnabled = currentDetails != null
         checkoutButton.isEnabled = hasRef
         openWindowButton.isEnabled = hasRef || currentWorktreeStatus?.exists == true
         runCommandButton.isEnabled = currentWorktreeStatus?.exists == true
+        approveButton.isVisible = ref == null || ref.state != ReviewState.APPROVED
+        approveButton.isEnabled = ref != null && ref.state != ReviewState.APPROVED
         reworkButton.isEnabled = hasRef
         reworkButton.text = if (ref?.state == ReviewState.REWORK) "Update Rework Note..." else "Needs Rework..."
         markReadyButton.isVisible = ref != null && ref.state != ReviewState.READY
         markReadyButton.isEnabled = ref != null && ref.state != ReviewState.READY
         promoteButton.isEnabled = hasRef
+
+        integrateApprovedButton.text = "Integrate Approved ($approvedCount)..."
+        integrateApprovedButton.isEnabled = approvedCount > 0
     }
 
     private fun selectedRef(): ReviewRef? {
@@ -522,6 +561,7 @@ class AgentReviewPanel(
         val repo = refService.primaryRepository() ?: return
         headerTitleLabel.text = "${ref.relativePath}  (${ref.shortHash})"
         headerMetaLabel.text = "Loading diff details..."
+        approvedBanner.isVisible = false
         reworkBanner.isVisible = false
         warningBanner.isVisible = false
 
@@ -557,6 +597,8 @@ class AgentReviewPanel(
 
         val statPart = details.shortStat.ifEmpty { "${details.files.size} file(s) changed" }
         headerMetaLabel.text = "Author: ${ref.authorName} • Updated ${ref.relativeDate} • vs ${details.baseRef} ($statPart)"
+
+        approvedBanner.isVisible = ref.state == ReviewState.APPROVED
 
         if (ref.state == ReviewState.REWORK) {
             val reason = ref.reworkReason?.takeIf { it.isNotBlank() }
@@ -603,6 +645,7 @@ class AgentReviewPanel(
         currentDetails = null
         headerTitleLabel.text = "Select a review ref to inspect"
         headerMetaLabel.text = ""
+        approvedBanner.isVisible = false
         reworkBanner.isVisible = false
         warningBanner.isVisible = false
         commitBodyArea.text = ""
@@ -618,10 +661,12 @@ class AgentReviewPanel(
         }
         val dirtySuffix = if (status.isDirty) " [DIRTY — uncommitted changes]" else ""
         val readyCount = allRefs.count { it.state == ReviewState.READY }
+        val approvedCount = allRefs.count { it.state == ReviewState.APPROVED }
         val reworkCount = allRefs.count { it.state == ReviewState.REWORK }
         val wipCount = allRefs.count { it.state == ReviewState.WIP }
         val breakdown = buildList {
             add("$readyCount ready")
+            if (approvedCount > 0) add("$approvedCount approved")
             if (reworkCount > 0) add("$reworkCount rework")
             if (wipCount > 0) add("$wipCount wip")
         }.joinToString(", ")
@@ -1035,6 +1080,252 @@ class AgentReviewPanel(
         })
     }
 
+    private fun openBatchIntegrateDialog() {
+        val repo = refService.primaryRepository() ?: return
+        val approvedRefs = allRefs.filter { it.state == ReviewState.APPROVED }
+        if (approvedRefs.isEmpty()) {
+            Messages.showInfoMessage(
+                project,
+                "No approved refs yet. Click Approve on refs you want to include in a batch.",
+                "Integrate Approved",
+            )
+            return
+        }
+
+        val defaultBase = refService.resolveBaseRef(repo)
+        val defaultBatch = "integrate/batch-${java.time.LocalDate.now()}"
+
+        val dialog = BatchIntegrateDialog(project, approvedRefs, defaultBase, defaultBatch)
+        if (!dialog.showAndGet()) return
+
+        val action = dialog.chosenAction ?: return
+        val chosenRefs = dialog.selectedRefs()
+        if (chosenRefs.isEmpty()) return
+
+        val baseRef = dialog.baseRef.ifEmpty { defaultBase }
+        val batchName = dialog.batchName.ifEmpty { defaultBatch }
+
+        when (action) {
+            BatchIntegrateAction.COPY_INTEGRATOR_PROMPT -> {
+                val slug = batchName.removePrefix("integrate/").trim('/')
+                val prompt = ReviewRefParser.buildBatchIntegratorPrompt(
+                    remoteName = settings.state.remoteName,
+                    remotePrefix = settings.normalizedRefPrefix,
+                    baseRef = baseRef,
+                    batchSlug = slug,
+                    refs = chosenRefs,
+                )
+                CopyPasteManager.getInstance().setContents(StringSelection(prompt))
+                notify(
+                    "Copied integrator prompt",
+                    "Prompt for ${chosenRefs.size} approved ref(s) onto $baseRef copied to clipboard.",
+                    NotificationType.INFORMATION,
+                )
+            }
+            BatchIntegrateAction.MERGE_LOCALLY -> {
+                runLocalBatchMerge(baseRef, batchName, chosenRefs, force = false)
+            }
+            BatchIntegrateAction.DELETE_APPROVED_REFS -> {
+                deleteApprovedRefsInBulk(chosenRefs)
+            }
+        }
+    }
+
+    private fun runLocalBatchMerge(
+        baseRef: String,
+        branchName: String,
+        refs: List<ReviewRef>,
+        force: Boolean,
+    ) {
+        val repo = refService.primaryRepository() ?: return
+        statusBarLabel.text = "Merging ${refs.size} approved ref(s) onto $baseRef in review worktree..."
+
+        ProgressManager.getInstance().run(object : Task.Backgroundable(
+            project,
+            "Merging ${refs.size} approved ref(s) into $branchName...",
+            false,
+        ) {
+            override fun run(indicator: ProgressIndicator) {
+                try {
+                    val liveStatus = worktreeService.inspectStatus(repo, allRefs)
+                    if (!force && liveStatus.exists && liveStatus.isDirty) {
+                        ApplicationManager.getApplication().invokeLater {
+                            if (project.isDisposed) return@invokeLater
+                            currentWorktreeStatus = liveStatus
+                            updateWorktreeStatusBar(liveStatus)
+                            val choice = Messages.showYesNoDialog(
+                                project,
+                                "The review worktree at\n${liveStatus.path}\nhas uncommitted changes.\n\nDiscard uncommitted changes and start batch merge on $branchName?",
+                                "Dirty Review Worktree",
+                                "Force & Merge",
+                                "Cancel",
+                                Messages.getWarningIcon(),
+                            )
+                            if (choice == Messages.YES) {
+                                runLocalBatchMerge(baseRef, branchName, refs, force = true)
+                            }
+                        }
+                        return
+                    }
+
+                    val mergeResult = worktreeService.mergeRefsIntoWorktreeBranch(
+                        repo = repo,
+                        baseRef = baseRef,
+                        branchName = branchName,
+                        refs = refs,
+                        force = force,
+                    )
+                    val updatedStatus = worktreeService.inspectStatus(repo, allRefs)
+
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        currentWorktreeStatus = updatedStatus
+                        updateWorktreeStatusBar(updatedStatus)
+                        tableModel.setCheckedOutSha(updatedStatus.currentSha)
+                        updateQuickButtons()
+
+                        if (mergeResult.allSucceeded) {
+                            val notification = NotificationGroupManager.getInstance()
+                                .getNotificationGroup("Agent Review Queue")
+                                .createNotification(
+                                    "Batch merge succeeded",
+                                    "Merged ${mergeResult.mergedRefs.size} ref(s) onto ${mergeResult.branchName} at ${mergeResult.worktreePath}.",
+                                    NotificationType.INFORMATION,
+                                )
+                            notification.addAction(
+                                NotificationAction.createSimpleExpiring("Open Worktree Window") {
+                                    worktreeService.openWorktreeInIdeWindow(repo)
+                                },
+                            )
+                            notification.addAction(
+                                NotificationAction.createSimpleExpiring("Push Branch to Remote") {
+                                    pushWorktreeBatchBranch(mergeResult.worktreePath, mergeResult.branchName)
+                                },
+                            )
+                            notification.notify(project)
+                        } else {
+                            val details = buildString {
+                                if (mergeResult.mergedRefs.isNotEmpty()) {
+                                    appendLine("Merged cleanly (${mergeResult.mergedRefs.size}):")
+                                    mergeResult.mergedRefs.forEach { appendLine("  ✓ ${it.slug}") }
+                                    appendLine()
+                                }
+                                mergeResult.failedRef?.let {
+                                    appendLine("Stopped on conflict / error in: ${it.slug} (${it.shortHash})")
+                                }
+                                if (mergeResult.remainingRefs.isNotEmpty()) {
+                                    appendLine("Remaining (${mergeResult.remainingRefs.size}): ${mergeResult.remainingRefs.joinToString(", ") { it.slug }}")
+                                }
+                                if (!mergeResult.errorOutput.isNullOrBlank()) {
+                                    appendLine()
+                                    append(mergeResult.errorOutput)
+                                }
+                            }
+                            val choice = Messages.showYesNoDialog(
+                                project,
+                                "$details\n\nOpen the review worktree window to resolve conflicts?",
+                                "Batch Merge Stopped on Conflict",
+                                "Open Worktree Window",
+                                "Close",
+                                Messages.getWarningIcon(),
+                            )
+                            if (choice == Messages.YES) {
+                                worktreeService.openWorktreeInIdeWindow(repo)
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error running local batch merge", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "Batch Merge Failed")
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    private fun pushWorktreeBatchBranch(worktreePath: java.nio.file.Path, branchName: String) {
+        val repo = refService.primaryRepository() ?: return
+        ProgressManager.getInstance().run(object : Task.Backgroundable(
+            project,
+            "Pushing $branchName to ${settings.state.remoteName}...",
+            false,
+        ) {
+            override fun run(indicator: ProgressIndicator) {
+                try {
+                    val res = refService.pushWorktreeHeadToBranch(repo, worktreePath, branchName)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        if (res.success) {
+                            notify(
+                                "Pushed integration branch",
+                                "Pushed $branchName to ${settings.state.remoteName}. Open a PR from $branchName when ready, then clean up approved refs.",
+                                NotificationType.INFORMATION,
+                            )
+                        } else {
+                            Messages.showErrorDialog(project, res.errorMessage(), "Push Branch Failed")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error pushing batch branch", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "Push Branch Failed")
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    private fun deleteApprovedRefsInBulk(refs: List<ReviewRef>) {
+        val repo = refService.primaryRepository() ?: return
+        val listPreview = refs.joinToString("\n") { "  • ${it.remoteRefName}" }
+        val confirm = Messages.showYesNoDialog(
+            project,
+            "Delete ${refs.size} remote review ref(s) from ${settings.state.remoteName}?\n\n$listPreview",
+            "Delete Approved Review Refs",
+            "Delete ${refs.size} Ref(s)",
+            "Cancel",
+            Messages.getWarningIcon(),
+        )
+        if (confirm != Messages.YES) return
+
+        ProgressManager.getInstance().run(object : Task.Backgroundable(
+            project,
+            "Deleting ${refs.size} approved ref(s)...",
+            false,
+        ) {
+            override fun run(indicator: ProgressIndicator) {
+                try {
+                    val res = refService.deleteRemoteRefs(repo, refs)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        if (res.success) {
+                            notify(
+                                "Approved refs cleaned up",
+                                "Deleted ${refs.size} remote review ref(s).",
+                                NotificationType.INFORMATION,
+                            )
+                            refreshFromLocalAndRemote(fetchRemote = false)
+                        } else {
+                            Messages.showErrorDialog(project, res.errorMessage(), "Bulk Delete Failed")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error deleting approved refs", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "Bulk Delete Failed")
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     private fun copyRefName(ref: ReviewRef) {
         CopyPasteManager.getInstance().setContents(StringSelection(ref.remoteRefName))
         notify("Copied", ref.remoteRefName, NotificationType.INFORMATION)
@@ -1237,6 +1528,7 @@ class AgentReviewPanel(
                     val state = value as? ReviewState ?: ReviewState.OTHER
                     val color = when (state) {
                         ReviewState.READY -> JBColor(0x1E7E34, 0x6AAB73)
+                        ReviewState.APPROVED -> JBColor(0x0D6EFD, 0x58A6FF)
                         ReviewState.WIP -> JBColor(0x6C757D, 0x9DA5B4)
                         ReviewState.REWORK -> JBColor(0xD97706, 0xF59E0B)
                         ReviewState.OTHER -> JBColor.GRAY

@@ -157,18 +157,30 @@ class ReviewRefService(private val project: Project) {
         return if (res.success) res.stdout else null
     }
 
-    fun deleteRemoteRef(repo: GitRepository, ref: ReviewRef): GitExecResult {
+    fun deleteRemoteRef(repo: GitRepository, ref: ReviewRef): GitExecResult =
+        deleteRemoteRefs(repo, listOf(ref))
+
+    fun deleteRemoteRefs(repo: GitRepository, refs: List<ReviewRef>): GitExecResult {
+        if (refs.isEmpty()) return GitExecResult(0, "", "")
         val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
         val rootPath = repo.root.toNioPath()
+        val pushArgs = buildList {
+            add(remote)
+            for (ref in refs) {
+                add(":${ref.remoteRefName}")
+            }
+        }
         val pushRes = GitCliRunner.runNetworkCommand(
             project = project,
             workingDir = rootPath,
             command = GitCommand.PUSH,
             remoteUrls = remoteUrls(repo, remote),
-            args = listOf(remote, ":${ref.remoteRefName}"),
+            args = pushArgs,
         )
         if (pushRes.success) {
-            GitCliRunner.runLocal(project, rootPath, listOf("update-ref", "-d", ref.localRefName))
+            for (ref in refs) {
+                GitCliRunner.runLocal(project, rootPath, listOf("update-ref", "-d", ref.localRefName))
+            }
         }
         return pushRes
     }
@@ -295,6 +307,22 @@ class ReviewRefService(private val project: Project) {
             fetchReviewRefs(repo)
         }
         return pushRes
+    }
+
+    fun pushWorktreeHeadToBranch(
+        repo: GitRepository,
+        worktreePath: Path,
+        branchName: String,
+    ): GitExecResult {
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+        val cleanBranch = branchName.trim().removePrefix("refs/heads/")
+        return GitCliRunner.runNetworkCommand(
+            project = project,
+            workingDir = worktreePath,
+            command = GitCommand.PUSH,
+            remoteUrls = remoteUrls(repo, remote),
+            args = listOf(remote, "HEAD:refs/heads/$cleanBranch"),
+        )
     }
 
     companion object {

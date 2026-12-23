@@ -4,9 +4,10 @@ import java.nio.file.Path
 
 enum class ReviewState(val segment: String, val displayName: String, val sortOrder: Int) {
     READY("ready", "Ready", 0),
-    WIP("wip", "WIP", 2),
-    REWORK("rework", "Rework", 1),
-    OTHER("", "Other", 3);
+    APPROVED("approved", "Approved", 1),
+    REWORK("rework", "Rework", 2),
+    WIP("wip", "WIP", 3),
+    OTHER("", "Other", 4);
 
     companion object {
         fun fromSegment(segment: String): ReviewState =

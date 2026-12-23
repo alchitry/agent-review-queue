@@ -263,6 +263,61 @@ class ReviewRefParserTest {
             tempDir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `parses approved refs and formats batch integrator prompt`() {
+        val f = ReviewRefParser.FIELD_SEP
+        val r = ReviewRefParser.RECORD_SEP
+        val output = buildString {
+            append(
+                listOf(
+                    "refs/remotes/review/approved/pin-planner",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "aaaaaaa",
+                    "Agent 1",
+                    "1766500000",
+                    "5 minutes ago",
+                    "Add visual pin planner",
+                    "",
+                ).joinToString(f),
+            )
+            append(r)
+            append('\n')
+            append(
+                listOf(
+                    "refs/remotes/review/approved/serial-pro",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "bbbbbbb",
+                    "Agent 2",
+                    "1766500100",
+                    "2 minutes ago",
+                    "Enhance serial terminal",
+                    "",
+                ).joinToString(f),
+            )
+            append(r)
+        }
+
+        val refs = ReviewRefParser.parseForEachRefOutput(output, "refs/review/")
+        assertEquals(2, refs.size)
+        assertEquals(ReviewState.APPROVED, refs[0].state)
+        assertEquals("pin-planner", refs[0].slug)
+        assertTrue(ReviewState.READY.sortOrder < ReviewState.APPROVED.sortOrder)
+        assertTrue(ReviewState.APPROVED.sortOrder < ReviewState.REWORK.sortOrder)
+
+        val prompt = ReviewRefParser.buildBatchIntegratorPrompt(
+            remoteName = "origin",
+            remotePrefix = "refs/review/",
+            baseRef = "origin/rust-v2.1.0",
+            batchSlug = "batch-1",
+            refs = refs,
+        )
+        assertTrue(prompt.contains("origin/rust-v2.1.0"))
+        assertTrue(prompt.contains("refs/review/approved/pin-planner"))
+        assertTrue(prompt.contains("refs/review/approved/serial-pro"))
+        assertTrue(prompt.contains("refs/review/ready/batch-1"))
+    }
 }
+
 
 

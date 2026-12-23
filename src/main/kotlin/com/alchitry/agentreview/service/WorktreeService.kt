@@ -120,6 +120,139 @@ class WorktreeService(
         return result
     }
 
+    data class BatchMergeResult(
+        val branchName: String,
+        val worktreePath: Path,
+        val mergedRefs: List<ReviewRef>,
+        val failedRef: ReviewRef?,
+        val remainingRefs: List<ReviewRef>,
+        val errorOutput: String?,
+    ) {
+        val allSucceeded: Boolean get() = failedRef == null
+    }
+
+    fun mergeRefsIntoWorktreeBranch(
+        repo: GitRepository,
+        baseRef: String,
+        branchName: String,
+        refs: List<ReviewRef>,
+        force: Boolean = false,
+    ): BatchMergeResult {
+        val repoPath = repo.root.toNioPath()
+        val wtPath = worktreePath(repo)
+        val cleanBranch = branchName.trim().removePrefix("refs/heads/").ifEmpty { "integrate/batch" }
+
+        try {
+            val gitMarker = wtPath.resolve(".git")
+            if (!Files.exists(gitMarker)) {
+                if (Files.exists(wtPath)) {
+                    val isEmptyDir = Files.isDirectory(wtPath) && Files.list(wtPath).use { !it.findFirst().isPresent }
+                    if (!isEmptyDir) {
+                        return BatchMergeResult(
+                            branchName = cleanBranch,
+                            worktreePath = wtPath,
+                            mergedRefs = emptyList(),
+                            failedRef = refs.firstOrNull(),
+                            remainingRefs = refs.drop(1),
+                            errorOutput = "Target review worktree path already exists and is not a Git worktree: $wtPath",
+                        )
+                    }
+                }
+                wtPath.parent?.let { Files.createDirectories(it) }
+                GitCliRunner.runLocal(project, repoPath, listOf("worktree", "prune"))
+                val addRes = GitCliRunner.runLocal(
+                    project,
+                    repoPath,
+                    listOf("worktree", "add", "--force", "--detach", wtPath.toString(), baseRef),
+                    timeoutMs = 180_000,
+                )
+                if (!addRes.success) {
+                    return BatchMergeResult(
+                        branchName = cleanBranch,
+                        worktreePath = wtPath,
+                        mergedRefs = emptyList(),
+                        failedRef = refs.firstOrNull(),
+                        remainingRefs = refs.drop(1),
+                        errorOutput = addRes.errorMessage(),
+                    )
+                }
+            }
+
+            // Abort any leftover merge in the review worktree if forcing a clean restart.
+            if (force) {
+                GitCliRunner.runLocal(project, wtPath, listOf("merge", "--abort"))
+            }
+
+            val checkoutArgs = buildList {
+                add("checkout")
+                if (force) add("--force")
+                add("-B")
+                add(cleanBranch)
+                add(baseRef)
+            }
+            val checkoutRes = GitCliRunner.runLocal(project, wtPath, checkoutArgs, timeoutMs = 120_000)
+            if (!checkoutRes.success) {
+                return BatchMergeResult(
+                    branchName = cleanBranch,
+                    worktreePath = wtPath,
+                    mergedRefs = emptyList(),
+                    failedRef = refs.firstOrNull(),
+                    remainingRefs = refs.drop(1),
+                    errorOutput = checkoutRes.errorMessage(),
+                )
+            }
+
+            val merged = mutableListOf<ReviewRef>()
+            for ((idx, ref) in refs.withIndex()) {
+                val mergeRes = GitCliRunner.runLocal(
+                    project,
+                    wtPath,
+                    listOf(
+                        "merge",
+                        "--no-ff",
+                        "--no-edit",
+                        "-m",
+                        "Merge review/${ref.slug}: ${ref.subject}",
+                        ref.commitHash,
+                    ),
+                    timeoutMs = 120_000,
+                )
+                if (!mergeRes.success) {
+                    VfsUtil.markDirtyAndRefresh(true, true, true, wtPath.toFile())
+                    return BatchMergeResult(
+                        branchName = cleanBranch,
+                        worktreePath = wtPath,
+                        mergedRefs = merged,
+                        failedRef = ref,
+                        remainingRefs = refs.drop(idx + 1),
+                        errorOutput = mergeRes.errorMessage(),
+                    )
+                }
+                merged.add(ref)
+            }
+
+            VfsUtil.markDirtyAndRefresh(true, true, true, wtPath.toFile())
+            return BatchMergeResult(
+                branchName = cleanBranch,
+                worktreePath = wtPath,
+                mergedRefs = merged,
+                failedRef = null,
+                remainingRefs = emptyList(),
+                errorOutput = null,
+            )
+        } catch (t: Throwable) {
+            logger.warn("Batch merge failed in worktree $wtPath", t)
+            return BatchMergeResult(
+                branchName = cleanBranch,
+                worktreePath = wtPath,
+                mergedRefs = emptyList(),
+                failedRef = refs.firstOrNull(),
+                remainingRefs = refs.drop(1),
+                errorOutput = "${t.javaClass.simpleName}: ${t.message ?: "Unexpected error"}",
+            )
+        }
+    }
+
     fun openWorktreeInIdeWindow(repo: GitRepository) {
         val wtPath = worktreePath(repo)
         val existing = ProjectUtil.findAndFocusExistingProjectForPath(wtPath)
