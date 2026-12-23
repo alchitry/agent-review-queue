@@ -14,6 +14,7 @@ import com.alchitry.agentreview.service.WorktreeService
 import com.alchitry.agentreview.settings.AgentReviewConfigurable
 import com.alchitry.agentreview.settings.AgentReviewSettings
 import com.intellij.icons.AllIcons
+import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
@@ -23,6 +24,7 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.progress.ProgressIndicator
@@ -44,7 +46,6 @@ import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
-import git4idea.repo.GitRepository
 import java.awt.BorderLayout
 import java.awt.FlowLayout
 import java.awt.Font
@@ -53,10 +54,13 @@ import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import javax.swing.BoxLayout
 import javax.swing.DefaultListModel
 import javax.swing.JButton
 import javax.swing.JList
+import javax.swing.JMenuItem
 import javax.swing.JPanel
+import javax.swing.JPopupMenu
 import javax.swing.JTable
 import javax.swing.ListSelectionModel
 import javax.swing.table.AbstractTableModel
@@ -64,8 +68,8 @@ import javax.swing.table.AbstractTableModel
 private enum class QueueFilter(val label: String) {
     READY("Ready"),
     ALL("All States"),
-    WIP("WIP"),
-    REWORK("Rework");
+    REWORK("Rework"),
+    WIP("WIP");
 
     override fun toString(): String = label
 
@@ -82,6 +86,7 @@ class AgentReviewPanel(
     parentDisposable: Disposable,
 ) : SimpleToolWindowPanel(true, true) {
 
+    private val logger = Logger.getInstance(AgentReviewPanel::class.java)
     private val refService get() = ReviewRefService.getInstance(project)
     private val worktreeService get() = WorktreeService.getInstance(project)
     private val diffService get() = ReviewDiffService.getInstance(project)
@@ -99,6 +104,13 @@ class AgentReviewPanel(
         font = font.deriveFont(Font.BOLD, font.size2D + 1f)
     }
     private val headerMetaLabel = JBLabel("")
+    private val reworkBanner = JBLabel("").apply {
+        isOpaque = true
+        background = JBColor(0xFFE8CC, 0x4A2500)
+        foreground = JBColor(0x9A3412, 0xFDBA74)
+        border = JBUI.Borders.empty(6, 8)
+        isVisible = false
+    }
     private val warningBanner = JBLabel("").apply {
         isOpaque = true
         background = JBColor(0xFFF3CD, 0x4E3A00)
@@ -116,6 +128,28 @@ class AgentReviewPanel(
     private val filesList = JBList(filesListModel)
     private val statusBarLabel = JBLabel("Review worktree: checking...")
 
+    private val diffButton = JButton("Diff", AllIcons.Actions.Diff).apply {
+        addActionListener { openDiffForSelected(null) }
+    }
+    private val checkoutButton = JButton("Checkout in Worktree", AllIcons.Actions.CheckOut).apply {
+        addActionListener { checkoutSelectedInWorktree(force = false, openWindowAfter = false) }
+    }
+    private val openWindowButton = JButton("Open Window", AllIcons.Nodes.Folder).apply {
+        addActionListener { openWorktreeWindow() }
+    }
+    private val runCommandButton = JButton("Run Command", AllIcons.Actions.Execute).apply {
+        addActionListener { runConfiguredCommand() }
+    }
+    private val reworkButton = JButton("Needs Rework...", AllIcons.Actions.Undo).apply {
+        addActionListener { requestReworkForSelected() }
+    }
+    private val markReadyButton = JButton("Mark Ready", AllIcons.Actions.Checked).apply {
+        addActionListener { moveSelectedToState(ReviewState.READY) }
+    }
+    private val promoteButton = JButton("Promote...", AllIcons.Vcs.Push).apply {
+        addActionListener { promoteSelectedToBranch() }
+    }
+
     private val filterCombo = ComboBox(QueueFilter.entries.toTypedArray()).apply {
         selectedItem = currentFilter
         addActionListener {
@@ -129,6 +163,7 @@ class AgentReviewPanel(
         configureTable()
         configureFilesList()
         buildLayout()
+        updateQuickButtons()
 
         AgentReviewPollingService.getInstance(project).addListener(parentDisposable) { refs ->
             ApplicationManager.getApplication().invokeLater {
@@ -151,7 +186,7 @@ class AgentReviewPanel(
             add(RunCommandAction())
             addSeparator()
             add(PromoteBranchAction())
-            add(MoveStateAction(ReviewState.REWORK, "Request Rework", AllIcons.Actions.Undo))
+            add(RequestReworkAction())
             add(MoveStateAction(ReviewState.READY, "Mark Ready", AllIcons.Actions.Checked))
             add(PushWorktreeBackAction())
             add(DiscardRefAction())
@@ -180,9 +215,9 @@ class AgentReviewPanel(
         refsTable.setShowGrid(false)
         refsTable.emptyText.text = "No review refs found. Click Fetch or switch Filter to 'All States'."
         refsTable.setDefaultRenderer(Any::class.java, ReviewTableCellRenderer())
-        refsTable.columnModel.getColumn(0).preferredWidth = 75
-        refsTable.columnModel.getColumn(0).maxWidth = 95
-        refsTable.columnModel.getColumn(1).preferredWidth = 180
+        refsTable.columnModel.getColumn(0).preferredWidth = 80
+        refsTable.columnModel.getColumn(0).maxWidth = 100
+        refsTable.columnModel.getColumn(1).preferredWidth = 190
         refsTable.columnModel.getColumn(2).preferredWidth = 110
         refsTable.columnModel.getColumn(2).maxWidth = 140
         refsTable.columnModel.getColumn(3).preferredWidth = 340
@@ -190,6 +225,7 @@ class AgentReviewPanel(
         refsTable.selectionModel.addListSelectionListener { e ->
             if (!e.valueIsAdjusting) {
                 val ref = selectedRef()
+                updateQuickButtons()
                 if (ref != null) {
                     loadDetailsFor(ref)
                 } else {
@@ -200,11 +236,64 @@ class AgentReviewPanel(
 
         refsTable.addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
-                if (e.clickCount == 2) {
+                if (e.clickCount == 2 && !e.isPopupTrigger) {
                     openDiffForSelected(null)
                 }
             }
+
+            override fun mousePressed(e: MouseEvent) = maybeShowContextMenu(e)
+            override fun mouseReleased(e: MouseEvent) = maybeShowContextMenu(e)
         })
+    }
+
+    private fun maybeShowContextMenu(e: MouseEvent) {
+        if (!e.isPopupTrigger) return
+        val row = refsTable.rowAtPoint(e.point)
+        if (row >= 0 && row != refsTable.selectedRow) {
+            refsTable.setRowSelectionInterval(row, row)
+        }
+        val ref = selectedRef() ?: return
+
+        val popup = JPopupMenu().apply {
+            add(JMenuItem("Show Diff", AllIcons.Actions.Diff).apply {
+                isEnabled = currentDetails != null
+                addActionListener { openDiffForSelected(null) }
+            })
+            add(JMenuItem("Checkout in Worktree", AllIcons.Actions.CheckOut).apply {
+                addActionListener { checkoutSelectedInWorktree(force = false, openWindowAfter = false) }
+            })
+            add(JMenuItem("Checkout & Open Window", AllIcons.Nodes.Folder).apply {
+                addActionListener { checkoutSelectedInWorktree(force = false, openWindowAfter = true) }
+            })
+            addSeparator()
+            add(JMenuItem("Mark as Needs Rework...", AllIcons.Actions.Undo).apply {
+                addActionListener { requestReworkForSelected() }
+            })
+            if (ref.state != ReviewState.READY) {
+                add(JMenuItem("Mark Ready", AllIcons.Actions.Checked).apply {
+                    addActionListener { moveSelectedToState(ReviewState.READY) }
+                })
+            }
+            add(JMenuItem("Promote to Branch...", AllIcons.Vcs.Push).apply {
+                addActionListener { promoteSelectedToBranch() }
+            })
+            if (currentWorktreeStatus?.exists == true) {
+                add(JMenuItem("Push Worktree Tweaks Back", AllIcons.Actions.Upload).apply {
+                    addActionListener { pushWorktreeBackToSelectedRef() }
+                })
+            }
+            addSeparator()
+            add(JMenuItem("Copy Ref Name", AllIcons.Actions.Copy).apply {
+                addActionListener { copyRefName(ref) }
+            })
+            add(JMenuItem("Copy Rework Prompt for Agent", AllIcons.Actions.Copy).apply {
+                addActionListener { copyReworkPrompt(ref, ref.reworkReason) }
+            })
+            add(JMenuItem("Discard Ref", AllIcons.Actions.GC).apply {
+                addActionListener { discardSelectedRef() }
+            })
+        }
+        popup.show(e.component, e.x, e.y)
     }
 
     private fun configureFilesList() {
@@ -253,26 +342,27 @@ class AgentReviewPanel(
     }
 
     private fun buildLayout() {
+        val bannersPanel = JBPanel<JBPanel<*>>().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            add(reworkBanner)
+            add(warningBanner)
+        }
+
         val headerPanel = JBPanel<JBPanel<*>>(BorderLayout()).apply {
             border = JBUI.Borders.empty(6, 8)
             add(headerTitleLabel, BorderLayout.NORTH)
             add(headerMetaLabel, BorderLayout.CENTER)
-            add(warningBanner, BorderLayout.SOUTH)
+            add(bannersPanel, BorderLayout.SOUTH)
         }
 
         val quickButtons = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.LEFT, 6, 4)).apply {
-            add(JButton("Diff", AllIcons.Actions.Diff).apply {
-                addActionListener { openDiffForSelected(null) }
-            })
-            add(JButton("Checkout in Worktree", AllIcons.Actions.CheckOut).apply {
-                addActionListener { checkoutSelectedInWorktree() }
-            })
-            add(JButton("Open Window", AllIcons.Nodes.Folder).apply {
-                addActionListener { openWorktreeWindow() }
-            })
-            add(JButton("Run Command", AllIcons.Actions.Execute).apply {
-                addActionListener { runConfiguredCommand() }
-            })
+            add(diffButton)
+            add(checkoutButton)
+            add(openWindowButton)
+            add(runCommandButton)
+            add(reworkButton)
+            add(markReadyButton)
+            add(promoteButton)
         }
 
         val detailsBodySplitter = JBSplitter(true, 0.38f).apply {
@@ -311,6 +401,20 @@ class AgentReviewPanel(
         setContent(contentRoot)
     }
 
+    private fun updateQuickButtons() {
+        val ref = selectedRef()
+        val hasRef = ref != null
+        diffButton.isEnabled = currentDetails != null
+        checkoutButton.isEnabled = hasRef
+        openWindowButton.isEnabled = hasRef || currentWorktreeStatus?.exists == true
+        runCommandButton.isEnabled = currentWorktreeStatus?.exists == true
+        reworkButton.isEnabled = hasRef
+        reworkButton.text = if (ref?.state == ReviewState.REWORK) "Update Rework Note..." else "Needs Rework..."
+        markReadyButton.isVisible = ref != null && ref.state != ReviewState.READY
+        markReadyButton.isEnabled = ref != null && ref.state != ReviewState.READY
+        promoteButton.isEnabled = hasRef
+    }
+
     private fun selectedRef(): ReviewRef? {
         val row = refsTable.selectedRow
         if (row < 0) return null
@@ -338,24 +442,34 @@ class AgentReviewPanel(
             true,
         ) {
             override fun run(indicator: ProgressIndicator) {
-                var fetchError: String? = null
-                if (fetchRemote) {
-                    refService.ensureFetchRefspec(repo)
-                    val fetchRes = refService.fetchReviewRefs(repo)
-                    if (!fetchRes.success) {
-                        fetchError = fetchRes.errorMessage()
+                try {
+                    var fetchError: String? = null
+                    if (fetchRemote) {
+                        refService.ensureFetchRefspec(repo)
+                        val fetchRes = refService.fetchReviewRefs(repo)
+                        if (!fetchRes.success) {
+                            fetchError = fetchRes.errorMessage()
+                        }
                     }
-                }
-                val refs = refService.listReviewRefs(repo)
-                val wtStatus = worktreeService.inspectStatus(repo, refs)
+                    val refs = refService.listReviewRefs(repo)
+                    val wtStatus = worktreeService.inspectStatus(repo, refs)
 
-                ApplicationManager.getApplication().invokeLater {
-                    if (project.isDisposed) return@invokeLater
-                    currentWorktreeStatus = wtStatus
-                    updateRefsList(refs)
-                    updateWorktreeStatusBar(wtStatus)
-                    if (fetchError != null) {
-                        notify("Fetch failed", fetchError, NotificationType.WARNING)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        currentWorktreeStatus = wtStatus
+                        updateRefsList(refs)
+                        updateWorktreeStatusBar(wtStatus)
+                        updateQuickButtons()
+                        if (fetchError != null) {
+                            notify("Fetch failed", fetchError, NotificationType.WARNING)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error refreshing agent review refs", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            notify("Refresh failed", t.message ?: t.javaClass.simpleName, NotificationType.ERROR)
+                        }
                     }
                 }
             }
@@ -366,6 +480,7 @@ class AgentReviewPanel(
         val previouslySelected = selectedRef()?.localRefName
         allRefs = refs
         applyFilter(previouslySelected)
+        currentWorktreeStatus?.let { updateWorktreeStatusBar(it) }
     }
 
     private fun applyFilter(selectRefName: String? = selectedRef()?.localRefName) {
@@ -374,6 +489,7 @@ class AgentReviewPanel(
 
         if (filtered.isEmpty()) {
             clearDetails()
+            updateQuickButtons()
             return
         }
 
@@ -383,12 +499,14 @@ class AgentReviewPanel(
             0
         }
         refsTable.setRowSelectionInterval(idx, idx)
+        updateQuickButtons()
     }
 
     private fun loadDetailsFor(ref: ReviewRef) {
         val repo = refService.primaryRepository() ?: return
         headerTitleLabel.text = "${ref.relativePath}  (${ref.shortHash})"
         headerMetaLabel.text = "Loading diff details..."
+        reworkBanner.isVisible = false
         warningBanner.isVisible = false
 
         ProgressManager.getInstance().run(object : Task.Backgroundable(
@@ -397,15 +515,20 @@ class AgentReviewPanel(
             true,
         ) {
             override fun run(indicator: ProgressIndicator) {
-                val details = refService.loadDetails(repo, ref)
-                val wtStatus = worktreeService.inspectStatus(repo, allRefs)
-                ApplicationManager.getApplication().invokeLater {
-                    if (project.isDisposed) return@invokeLater
-                    currentWorktreeStatus = wtStatus
-                    updateWorktreeStatusBar(wtStatus)
-                    if (selectedRef()?.localRefName == ref.localRefName) {
-                        renderDetails(details)
+                try {
+                    val details = refService.loadDetails(repo, ref)
+                    val wtStatus = worktreeService.inspectStatus(repo, allRefs)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        currentWorktreeStatus = wtStatus
+                        updateWorktreeStatusBar(wtStatus)
+                        if (selectedRef()?.localRefName == ref.localRefName) {
+                            renderDetails(details)
+                        }
+                        updateQuickButtons()
                     }
+                } catch (t: Throwable) {
+                    logger.warn("Error loading details for ${ref.relativePath}", t)
                 }
             }
         })
@@ -419,6 +542,14 @@ class AgentReviewPanel(
         val statPart = details.shortStat.ifEmpty { "${details.files.size} file(s) changed" }
         headerMetaLabel.text = "Author: ${ref.authorName} • Updated ${ref.relativeDate} • vs ${details.baseRef} ($statPart)"
 
+        if (ref.state == ReviewState.REWORK) {
+            val reason = ref.reworkReason?.takeIf { it.isNotBlank() }
+            reworkBanner.text = if (reason != null) "Needs Rework: $reason" else "Marked as Needs Rework"
+            reworkBanner.isVisible = true
+        } else {
+            reworkBanner.isVisible = false
+        }
+
         val sensitive = details.sensitiveFiles
         if (sensitive.isNotEmpty()) {
             warningBanner.text = "Build/script files modified (${sensitive.size}): " +
@@ -430,8 +561,9 @@ class AgentReviewPanel(
 
         val bodyText = buildString {
             appendLine(ref.subject)
-            if (ref.checksPassed != null || ref.manualTest != null || ref.agentName != null) {
+            if (ref.checksPassed != null || ref.manualTest != null || ref.agentName != null || ref.reworkReason != null) {
                 appendLine()
+                ref.reworkReason?.let { appendLine("Rework Reason: $it") }
                 ref.agentName?.let { appendLine("Agent: $it") }
                 ref.checksPassed?.let { appendLine("Checks Passed: $it") }
                 ref.manualTest?.let { appendLine("Manual Test: $it") }
@@ -448,12 +580,14 @@ class AgentReviewPanel(
         for (file in details.files) {
             filesListModel.addElement(file)
         }
+        updateQuickButtons()
     }
 
     private fun clearDetails() {
         currentDetails = null
         headerTitleLabel.text = "Select a review ref to inspect"
         headerMetaLabel.text = ""
+        reworkBanner.isVisible = false
         warningBanner.isVisible = false
         commitBodyArea.text = ""
         filesListModel.clear()
@@ -468,8 +602,14 @@ class AgentReviewPanel(
         }
         val dirtySuffix = if (status.isDirty) " [DIRTY — uncommitted changes]" else ""
         val readyCount = allRefs.count { it.state == ReviewState.READY }
-        val countSummary = "${readyCount} ready / ${allRefs.size} total"
-        statusBarLabel.text = "Refs: $countSummary • Review worktree: ${status.path} • $stateText$dirtySuffix"
+        val reworkCount = allRefs.count { it.state == ReviewState.REWORK }
+        val wipCount = allRefs.count { it.state == ReviewState.WIP }
+        val breakdown = buildList {
+            add("$readyCount ready")
+            if (reworkCount > 0) add("$reworkCount rework")
+            if (wipCount > 0) add("$wipCount wip")
+        }.joinToString(", ")
+        statusBarLabel.text = "Refs: $breakdown (${allRefs.size} total) • Worktree: ${status.path} • $stateText$dirtySuffix"
     }
 
     private fun openDiffForSelected(initialFile: ChangedFile?) {
@@ -478,24 +618,20 @@ class AgentReviewPanel(
         diffService.showDiff(repo, details, initialFile)
     }
 
-    private fun checkoutSelectedInWorktree() {
-        val repo = refService.primaryRepository() ?: return
-        val ref = selectedRef() ?: return
-
-        val status = currentWorktreeStatus
-        var force = false
-        if (status != null && status.exists && status.isDirty) {
-            val choice = Messages.showYesNoDialog(
-                project,
-                "The review worktree at\n${status.path}\nhas uncommitted changes.\n\nDiscard uncommitted changes and check out ${ref.relativePath}?",
-                "Dirty Review Worktree",
-                "Force Checkout",
-                "Cancel",
-                Messages.getWarningIcon(),
-            )
-            if (choice != Messages.YES) return
-            force = true
+    private fun checkoutSelectedInWorktree(force: Boolean = false, openWindowAfter: Boolean = false) {
+        val repo = refService.primaryRepository()
+        if (repo == null) {
+            Messages.showErrorDialog(project, "No Git repository detected in this project.", "Worktree Checkout Failed")
+            return
         }
+        val ref = selectedRef()
+        if (ref == null) {
+            Messages.showInfoMessage(project, "Select a review ref first.", "Checkout in Worktree")
+            return
+        }
+
+        val targetPath = worktreeService.worktreePath(repo)
+        statusBarLabel.text = "Checking out ${ref.relativePath} (${ref.shortHash}) into $targetPath..."
 
         ProgressManager.getInstance().run(object : Task.Backgroundable(
             project,
@@ -503,21 +639,86 @@ class AgentReviewPanel(
             false,
         ) {
             override fun run(indicator: ProgressIndicator) {
-                val res = worktreeService.checkoutInWorktree(repo, ref, force)
-                val updatedStatus = worktreeService.inspectStatus(repo, allRefs)
-                ApplicationManager.getApplication().invokeLater {
-                    if (project.isDisposed) return@invokeLater
-                    currentWorktreeStatus = updatedStatus
-                    updateWorktreeStatusBar(updatedStatus)
-                    tableModel.setCheckedOutSha(updatedStatus.currentSha)
-                    if (res.success) {
-                        notify(
-                            "Checked out in review worktree",
-                            "${ref.relativePath} (${ref.shortHash}) is ready at ${updatedStatus.path}",
-                            NotificationType.INFORMATION,
-                        )
-                    } else {
-                        Messages.showErrorDialog(project, res.errorMessage(), "Worktree Checkout Failed")
+                try {
+                    val liveStatus = worktreeService.inspectStatus(repo, allRefs)
+                    if (!force && liveStatus.exists && liveStatus.isDirty) {
+                        ApplicationManager.getApplication().invokeLater {
+                            if (project.isDisposed) return@invokeLater
+                            currentWorktreeStatus = liveStatus
+                            updateWorktreeStatusBar(liveStatus)
+                            val choice = Messages.showYesNoDialog(
+                                project,
+                                "The review worktree at\n${liveStatus.path}\nhas uncommitted changes.\n\nDiscard uncommitted changes and check out ${ref.relativePath}?",
+                                "Dirty Review Worktree",
+                                "Force Checkout",
+                                "Cancel",
+                                Messages.getWarningIcon(),
+                            )
+                            if (choice == Messages.YES) {
+                                checkoutSelectedInWorktree(force = true, openWindowAfter = openWindowAfter)
+                            }
+                        }
+                        return
+                    }
+
+                    val res = worktreeService.checkoutInWorktree(repo, ref, force)
+                    val updatedStatus = worktreeService.inspectStatus(repo, allRefs)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        currentWorktreeStatus = updatedStatus
+                        updateWorktreeStatusBar(updatedStatus)
+                        tableModel.setCheckedOutSha(updatedStatus.currentSha)
+                        updateQuickButtons()
+
+                        if (res.success) {
+                            if (openWindowAfter) {
+                                worktreeService.openWorktreeInIdeWindow(repo)
+                            } else {
+                                val notification = NotificationGroupManager.getInstance()
+                                    .getNotificationGroup("Agent Review Queue")
+                                    .createNotification(
+                                        "Checked out in review worktree",
+                                        "${ref.relativePath} (${ref.shortHash}) is ready at ${updatedStatus.path}",
+                                        NotificationType.INFORMATION,
+                                    )
+                                notification.addAction(
+                                    NotificationAction.createSimpleExpiring("Open Worktree Window") {
+                                        worktreeService.openWorktreeInIdeWindow(repo)
+                                    },
+                                )
+                                notification.notify(project)
+                            }
+                        } else {
+                            val err = res.errorMessage()
+                            if (!force && (err.contains("overwritten by checkout", ignoreCase = true) ||
+                                    err.contains("local changes", ignoreCase = true))
+                            ) {
+                                val retry = Messages.showYesNoDialog(
+                                    project,
+                                    "Checkout failed due to local changes in ${updatedStatus.path}:\n\n$err\n\nForce checkout and discard uncommitted changes?",
+                                    "Worktree Checkout Failed",
+                                    "Force Checkout",
+                                    "Cancel",
+                                    Messages.getWarningIcon(),
+                                )
+                                if (retry == Messages.YES) {
+                                    checkoutSelectedInWorktree(force = true, openWindowAfter = openWindowAfter)
+                                }
+                            } else {
+                                Messages.showErrorDialog(project, err, "Worktree Checkout Failed")
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Unexpected error during worktree checkout", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(
+                                project,
+                                "${t.javaClass.simpleName}: ${t.message ?: "Unexpected error"}",
+                                "Worktree Checkout Failed",
+                            )
+                        }
                     }
                 }
             }
@@ -526,20 +727,34 @@ class AgentReviewPanel(
 
     private fun openWorktreeWindow() {
         val repo = refService.primaryRepository() ?: return
-        val status = worktreeService.inspectStatus(repo, allRefs)
-        if (!status.exists) {
-            val ref = selectedRef()
-            if (ref == null) {
-                Messages.showInfoMessage(
-                    project,
-                    "Select a review ref and check it out first to create the review worktree.",
-                    "Review Worktree Not Created",
-                )
-                return
+        ProgressManager.getInstance().run(object : Task.Backgroundable(
+            project,
+            "Opening review worktree...",
+            false,
+        ) {
+            override fun run(indicator: ProgressIndicator) {
+                val status = worktreeService.inspectStatus(repo, allRefs)
+                ApplicationManager.getApplication().invokeLater {
+                    if (project.isDisposed) return@invokeLater
+                    currentWorktreeStatus = status
+                    updateWorktreeStatusBar(status)
+                    if (!status.exists) {
+                        val ref = selectedRef()
+                        if (ref == null) {
+                            Messages.showInfoMessage(
+                                project,
+                                "Select a review ref and check it out first to create the review worktree.",
+                                "Review Worktree Not Created",
+                            )
+                            return@invokeLater
+                        }
+                        checkoutSelectedInWorktree(force = false, openWindowAfter = true)
+                    } else {
+                        worktreeService.openWorktreeInIdeWindow(repo)
+                    }
+                }
             }
-            checkoutSelectedInWorktree()
-        }
-        worktreeService.openWorktreeInIdeWindow(repo)
+        })
     }
 
     private fun runConfiguredCommand() {
@@ -570,6 +785,58 @@ class AgentReviewPanel(
         worktreeService.runCommandInWorktree(repo, command, "Review ($label): $command")
     }
 
+    private fun requestReworkForSelected() {
+        val repo = refService.primaryRepository() ?: return
+        val ref = selectedRef() ?: return
+
+        val dialog = RequestReworkDialog(project, ref, settings.normalizedRefPrefix)
+        if (!dialog.showAndGet()) return
+
+        val feedback = dialog.feedback.takeIf { it.isNotBlank() }
+        val copyPrompt = dialog.copyPromptToClipboard
+
+        statusBarLabel.text = "Marking ${ref.slug} as needs rework..."
+
+        ProgressManager.getInstance().run(object : Task.Backgroundable(
+            project,
+            "Marking ${ref.slug} as needs rework...",
+            false,
+        ) {
+            override fun run(indicator: ProgressIndicator) {
+                try {
+                    val res = refService.requestRework(repo, ref, feedback)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        if (res.success) {
+                            if (copyPrompt) {
+                                copyReworkPrompt(ref, feedback, showNotification = false)
+                            }
+                            val msg = buildString {
+                                append("Moved ${ref.slug} to rework/${ref.slug}.")
+                                if (copyPrompt) append(" Rework prompt copied to clipboard.")
+                            }
+                            notify("Marked as Needs Rework", msg, NotificationType.INFORMATION)
+                            refreshFromLocalAndRemote(fetchRemote = false)
+                        } else {
+                            Messages.showErrorDialog(project, res.errorMessage(), "Request Rework Failed")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error marking ref as needs rework", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(
+                                project,
+                                "${t.javaClass.simpleName}: ${t.message ?: "Unexpected error"}",
+                                "Request Rework Failed",
+                            )
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     private fun promoteSelectedToBranch() {
         val repo = refService.primaryRepository() ?: return
         val ref = selectedRef() ?: return
@@ -592,18 +859,27 @@ class AgentReviewPanel(
             false,
         ) {
             override fun run(indicator: ProgressIndicator) {
-                val res = refService.promoteToBranch(repo, ref, branchName)
-                ApplicationManager.getApplication().invokeLater {
-                    if (project.isDisposed) return@invokeLater
-                    if (res.success) {
-                        notify(
-                            "Promoted to branch",
-                            "Pushed ${ref.shortHash} to ${settings.state.remoteName}/$branchName.",
-                            NotificationType.INFORMATION,
-                        )
-                        refreshFromLocalAndRemote(fetchRemote = true)
-                    } else {
-                        Messages.showErrorDialog(project, res.errorMessage(), "Promote Failed")
+                try {
+                    val res = refService.promoteToBranch(repo, ref, branchName)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        if (res.success) {
+                            notify(
+                                "Promoted to branch",
+                                "Pushed ${ref.shortHash} to ${settings.state.remoteName}/$branchName.",
+                                NotificationType.INFORMATION,
+                            )
+                            refreshFromLocalAndRemote(fetchRemote = true)
+                        } else {
+                            Messages.showErrorDialog(project, res.errorMessage(), "Promote Failed")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error promoting ref", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "Promote Failed")
+                        }
                     }
                 }
             }
@@ -621,18 +897,27 @@ class AgentReviewPanel(
             false,
         ) {
             override fun run(indicator: ProgressIndicator) {
-                val res = refService.moveRefState(repo, ref, targetState)
-                ApplicationManager.getApplication().invokeLater {
-                    if (project.isDisposed) return@invokeLater
-                    if (res.success) {
-                        notify(
-                            "Review state updated",
-                            "Moved ${ref.slug} to ${targetState.displayName}.",
-                            NotificationType.INFORMATION,
-                        )
-                        refreshFromLocalAndRemote(fetchRemote = false)
-                    } else {
-                        Messages.showErrorDialog(project, res.errorMessage(), "Move State Failed")
+                try {
+                    val res = refService.moveRefState(repo, ref, targetState)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        if (res.success) {
+                            notify(
+                                "Review state updated",
+                                "Moved ${ref.slug} to ${targetState.displayName}.",
+                                NotificationType.INFORMATION,
+                            )
+                            refreshFromLocalAndRemote(fetchRemote = false)
+                        } else {
+                            Messages.showErrorDialog(project, res.errorMessage(), "Move State Failed")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error moving ref state", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "Move State Failed")
+                        }
                     }
                 }
             }
@@ -664,18 +949,27 @@ class AgentReviewPanel(
             false,
         ) {
             override fun run(indicator: ProgressIndicator) {
-                val res = refService.pushWorktreeHeadToRef(repo, wtStatus.path, ref)
-                ApplicationManager.getApplication().invokeLater {
-                    if (project.isDisposed) return@invokeLater
-                    if (res.success) {
-                        notify(
-                            "Pushed tweaks back",
-                            "Updated ${ref.remoteRefName} from review worktree.",
-                            NotificationType.INFORMATION,
-                        )
-                        refreshFromLocalAndRemote(fetchRemote = false)
-                    } else {
-                        Messages.showErrorDialog(project, res.errorMessage(), "Push Failed")
+                try {
+                    val res = refService.pushWorktreeHeadToRef(repo, wtStatus.path, ref)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        if (res.success) {
+                            notify(
+                                "Pushed tweaks back",
+                                "Updated ${ref.remoteRefName} from review worktree.",
+                                NotificationType.INFORMATION,
+                            )
+                            refreshFromLocalAndRemote(fetchRemote = false)
+                        } else {
+                            Messages.showErrorDialog(project, res.errorMessage(), "Push Failed")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error pushing worktree back", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "Push Failed")
+                        }
                     }
                 }
             }
@@ -702,18 +996,45 @@ class AgentReviewPanel(
             false,
         ) {
             override fun run(indicator: ProgressIndicator) {
-                val res = refService.deleteRemoteRef(repo, ref)
-                ApplicationManager.getApplication().invokeLater {
-                    if (project.isDisposed) return@invokeLater
-                    if (res.success) {
-                        notify("Review ref deleted", "Removed ${ref.remoteRefName}.", NotificationType.INFORMATION)
-                        refreshFromLocalAndRemote(fetchRemote = false)
-                    } else {
-                        Messages.showErrorDialog(project, res.errorMessage(), "Delete Failed")
+                try {
+                    val res = refService.deleteRemoteRef(repo, ref)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        if (res.success) {
+                            notify("Review ref deleted", "Removed ${ref.remoteRefName}.", NotificationType.INFORMATION)
+                            refreshFromLocalAndRemote(fetchRemote = false)
+                        } else {
+                            Messages.showErrorDialog(project, res.errorMessage(), "Delete Failed")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error deleting remote ref", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "Delete Failed")
+                        }
                     }
                 }
             }
         })
+    }
+
+    private fun copyRefName(ref: ReviewRef) {
+        CopyPasteManager.getInstance().setContents(StringSelection(ref.remoteRefName))
+        notify("Copied", ref.remoteRefName, NotificationType.INFORMATION)
+    }
+
+    private fun copyReworkPrompt(ref: ReviewRef, feedback: String?, showNotification: Boolean = true) {
+        val prompt = ReviewRefParser.buildAgentReworkPrompt(
+            remoteName = settings.state.remoteName,
+            remotePrefix = settings.normalizedRefPrefix,
+            slug = ref.slug,
+            feedback = feedback,
+        )
+        CopyPasteManager.getInstance().setContents(StringSelection(prompt))
+        if (showNotification) {
+            notify("Copied rework prompt", "Ready to paste into your remote agent chat.", NotificationType.INFORMATION)
+        }
     }
 
     private fun notify(title: String, content: String, type: NotificationType) {
@@ -742,7 +1063,7 @@ class AgentReviewPanel(
 
     private inner class CheckoutWorktreeAction :
         AnAction("Checkout in Review Worktree", "Check out selected ref in persistent review worktree", AllIcons.Actions.CheckOut) {
-        override fun actionPerformed(e: AnActionEvent) = checkoutSelectedInWorktree()
+        override fun actionPerformed(e: AnActionEvent) = checkoutSelectedInWorktree(force = false, openWindowAfter = false)
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = selectedRef() != null
         }
@@ -764,6 +1085,15 @@ class AgentReviewPanel(
     private inner class PromoteBranchAction :
         AnAction("Promote to Branch", "Push selected review ref to a normal remote branch", AllIcons.Vcs.Push) {
         override fun actionPerformed(e: AnActionEvent) = promoteSelectedToBranch()
+        override fun update(e: AnActionEvent) {
+            e.presentation.isEnabled = selectedRef() != null
+        }
+        override fun getActionUpdateThread() = ActionUpdateThread.EDT
+    }
+
+    private inner class RequestReworkAction :
+        AnAction("Mark as Needs Rework", "Move selected ref to rework/ with optional feedback for the remote agent", AllIcons.Actions.Undo) {
+        override fun actionPerformed(e: AnActionEvent) = requestReworkForSelected()
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = selectedRef() != null
         }
@@ -805,8 +1135,7 @@ class AgentReviewPanel(
         AnAction("Copy Ref Name", "Copy remote review ref name to clipboard", AllIcons.Actions.Copy) {
         override fun actionPerformed(e: AnActionEvent) {
             val ref = selectedRef() ?: return
-            CopyPasteManager.getInstance().setContents(StringSelection(ref.remoteRefName))
-            notify("Copied", ref.remoteRefName, NotificationType.INFORMATION)
+            copyRefName(ref)
         }
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = selectedRef() != null
@@ -837,7 +1166,10 @@ class AgentReviewPanel(
 
         fun setCheckedOutSha(activeSha: String?) {
             checkedOutSha = activeSha
-            fireTableDataChanged()
+            if (rows.isNotEmpty()) {
+                // Update rows in-place so the table keeps its current selection.
+                fireTableRowsUpdated(0, rows.lastIndex)
+            }
         }
 
         fun refAt(row: Int): ReviewRef? = rows.getOrNull(row)

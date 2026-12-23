@@ -194,6 +194,63 @@ class ReviewRefService(private val project: Project) {
         return pushRes
     }
 
+    /**
+     * Moves [ref] to `rework/<slug>` (or updates it in-place if already in rework).
+     * When [feedback] is non-blank, creates a lightweight empty commit on top of
+     * [ref.commitHash] using `git commit-tree` (without touching any working tree)
+     * so remote agents immediately see the feedback in `git log -1`.
+     */
+    fun requestRework(repo: GitRepository, ref: ReviewRef, feedback: String?): GitExecResult {
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+        val rootPath = repo.root.toNioPath()
+        val targetRemoteRef = ReviewRefParser.buildRemoteRefPath(
+            settings.normalizedRefPrefix,
+            ReviewState.REWORK,
+            ref.slug,
+        )
+
+        val commitToPush = if (!feedback.isNullOrBlank()) {
+            val treeRes = GitCliRunner.runLocal(
+                project,
+                rootPath,
+                listOf("rev-parse", "${ref.commitHash}^{tree}"),
+            )
+            if (!treeRes.success) return treeRes
+            val treeSha = treeRes.stdout.trim()
+            val message = ReviewRefParser.buildReworkCommitMessage(ref.slug, feedback)
+
+            val commitRes = GitCliRunner.runLocal(
+                project,
+                rootPath,
+                listOf("commit-tree", treeSha, "-p", ref.commitHash, "-m", message),
+            )
+            if (!commitRes.success) return commitRes
+            commitRes.stdout.trim()
+        } else {
+            ref.commitHash
+        }
+
+        val pushArgs = mutableListOf("--force", remote, "$commitToPush:$targetRemoteRef")
+        if (ref.remoteRefName != targetRemoteRef) {
+            pushArgs.add(":${ref.remoteRefName}")
+        }
+
+        val pushRes = GitCliRunner.runNetworkCommand(
+            project = project,
+            workingDir = rootPath,
+            command = GitCommand.PUSH,
+            remoteUrls = remoteUrls(repo, remote),
+            args = pushArgs,
+        )
+        if (pushRes.success) {
+            if (ref.remoteRefName != targetRemoteRef) {
+                GitCliRunner.runLocal(project, rootPath, listOf("update-ref", "-d", ref.localRefName))
+            }
+            fetchReviewRefs(repo)
+        }
+        return pushRes
+    }
+
     fun promoteToBranch(
         repo: GitRepository,
         ref: ReviewRef,

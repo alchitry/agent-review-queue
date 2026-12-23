@@ -14,8 +14,10 @@ import com.intellij.ide.impl.ProjectUtil
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
+import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.util.execution.ParametersListUtil
 import git4idea.repo.GitRepository
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +32,7 @@ class WorktreeService(
     private val coroutineScope: CoroutineScope,
 ) {
 
+    private val logger = Logger.getInstance(WorktreeService::class.java)
     private val settings get() = AgentReviewSettings.getInstance(project)
 
     fun worktreePath(repo: GitRepository): Path =
@@ -71,38 +74,59 @@ class WorktreeService(
         val repoPath = repo.root.toNioPath()
         val wtPath = worktreePath(repo)
 
-        val gitMarker = wtPath.resolve(".git")
-        if (!Files.exists(gitMarker)) {
-            if (Files.exists(wtPath)) {
-                val isEmptyDir = Files.isDirectory(wtPath) && Files.list(wtPath).use { !it.findFirst().isPresent }
-                if (!isEmptyDir) {
-                    return GitExecResult(
-                        exitCode = 1,
-                        stdout = "",
-                        stderr = "Target review worktree path already exists and is not a Git worktree: $wtPath",
-                    )
+        val result = try {
+            val gitMarker = wtPath.resolve(".git")
+            if (!Files.exists(gitMarker)) {
+                if (Files.exists(wtPath)) {
+                    val isEmptyDir = Files.isDirectory(wtPath) && Files.list(wtPath).use { !it.findFirst().isPresent }
+                    if (!isEmptyDir) {
+                        return GitExecResult(
+                            exitCode = 1,
+                            stdout = "",
+                            stderr = "Target review worktree path already exists and is not a Git worktree:\n$wtPath\n\nChoose a different path in Settings → Tools → Agent Review Queue or remove that directory.",
+                        )
+                    }
                 }
+                wtPath.parent?.let { Files.createDirectories(it) }
+                // Clean up stale worktree registrations if the directory was previously deleted externally.
+                GitCliRunner.runLocal(project, repoPath, listOf("worktree", "prune"))
+                GitCliRunner.runLocal(
+                    project,
+                    repoPath,
+                    listOf("worktree", "add", "--force", "--detach", wtPath.toString(), ref.commitHash),
+                    timeoutMs = 180_000,
+                )
+            } else {
+                val args = buildList {
+                    add("checkout")
+                    if (force) add("--force")
+                    add("--detach")
+                    add(ref.commitHash)
+                }
+                GitCliRunner.runLocal(project, wtPath, args, timeoutMs = 120_000)
             }
-            wtPath.parent?.let { Files.createDirectories(it) }
-            return GitCliRunner.runLocal(
-                project,
-                repoPath,
-                listOf("worktree", "add", "--detach", wtPath.toString(), ref.commitHash),
-                timeoutMs = 120_000,
+        } catch (t: Throwable) {
+            logger.warn("Failed checking out ${ref.relativePath} in worktree $wtPath", t)
+            GitExecResult(
+                exitCode = 1,
+                stdout = "",
+                stderr = "${t.javaClass.simpleName}: ${t.message ?: "Unexpected error during worktree checkout"}",
             )
         }
 
-        val args = buildList {
-            add("checkout")
-            if (force) add("--force")
-            add("--detach")
-            add(ref.commitHash)
+        if (result.success) {
+            VfsUtil.markDirtyAndRefresh(true, true, true, wtPath.toFile())
         }
-        return GitCliRunner.runLocal(project, wtPath, args, timeoutMs = 60_000)
+        return result
     }
 
     fun openWorktreeInIdeWindow(repo: GitRepository) {
         val wtPath = worktreePath(repo)
+        val existing = ProjectUtil.findAndFocusExistingProjectForPath(wtPath)
+        if (existing != null) {
+            VfsUtil.markDirtyAndRefresh(true, true, true, wtPath.toFile())
+            return
+        }
         val task = OpenProjectTask {
             forceOpenInNewFrame = true
         }

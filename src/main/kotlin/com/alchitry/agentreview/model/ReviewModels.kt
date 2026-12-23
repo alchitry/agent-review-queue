@@ -35,6 +35,7 @@ data class ReviewRef(
     val checksPassed: String? get() = trailer("Checks-Passed")
     val manualTest: String? get() = trailer("Manual-Test")
     val agentName: String? get() = trailer("Agent")
+    val reworkReason: String? get() = trailer("Rework-Reason")
 }
 
 enum class FileChangeStatus(val code: String, val label: String) {

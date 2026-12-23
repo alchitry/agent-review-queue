@@ -242,4 +242,43 @@ object ReviewRefParser {
             .trim('-', '/', '.')
         return cleaned.ifEmpty { "agent-review" }
     }
+
+    fun buildReworkCommitMessage(slug: String, feedback: String): String {
+        val trimmed = feedback.trim()
+        val singleLineSummary = trimmed.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+            .take(240)
+        return buildString {
+            appendLine("Rework requested: $slug")
+            appendLine()
+            appendLine(trimmed)
+            appendLine()
+            append("Rework-Reason: $singleLineSummary")
+        }
+    }
+
+    fun buildAgentReworkPrompt(
+        remoteName: String,
+        remotePrefix: String,
+        slug: String,
+        feedback: String?,
+    ): String {
+        val reworkRef = buildRemoteRefPath(remotePrefix, ReviewState.REWORK, slug)
+        val readyRef = buildRemoteRefPath(remotePrefix, ReviewState.READY, slug)
+        val cleanRemote = remoteName.trim().ifEmpty { "origin" }
+        return buildString {
+            appendLine("Please rework `$reworkRef`.")
+            appendLine("Fetch it first with:")
+            appendLine("`git fetch $cleanRemote $reworkRef && git checkout --detach FETCH_HEAD`")
+            if (!feedback.isNullOrBlank()) {
+                appendLine()
+                appendLine("Feedback:")
+                appendLine(feedback.trim())
+            }
+            appendLine()
+            append("When updated and verified, push back with: `git push -f $cleanRemote HEAD:$readyRef :$reworkRef`")
+        }
+    }
 }

@@ -214,5 +214,55 @@ class ReviewRefParserTest {
             tempDir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `creates rework commit with commit-tree and parses Rework-Reason trailer`() {
+        val tempDir = java.nio.file.Files.createTempDirectory("agent-review-rework-test")
+        try {
+            fun runGit(vararg args: String): String {
+                val proc = ProcessBuilder(listOf("git") + args)
+                    .directory(tempDir.toFile())
+                    .redirectErrorStream(true)
+                    .start()
+                val out = proc.inputStream.bufferedReader().readText()
+                val exit = proc.waitFor()
+                assertEquals("git ${args.joinToString(" ")} failed:\n$out", 0, exit)
+                return out
+            }
+
+            runGit("init", "-b", "main")
+            runGit("config", "user.name", "Reviewer")
+            runGit("config", "user.email", "reviewer@example.com")
+            java.nio.file.Files.writeString(tempDir.resolve("main.rs"), "fn main() {}\n")
+            runGit("add", "main.rs")
+            runGit("commit", "-m", "Initial commit")
+            val headSha = runGit("rev-parse", "HEAD").trim()
+            val treeSha = runGit("rev-parse", "$headSha^{tree}").trim()
+
+            val msg = ReviewRefParser.buildReworkCommitMessage("fix-usb", "Still hangs on unplug.\nAdd a read timeout.")
+            val reworkSha = runGit("commit-tree", treeSha, "-p", headSha, "-m", msg).trim()
+            runGit("update-ref", "refs/remotes/review/rework/fix-usb", reworkSha)
+
+            val output = runGit(
+                "for-each-ref",
+                "--format=${ReviewRefParser.buildForEachRefFormat()}",
+                "refs/remotes/review/",
+            )
+            val parsed = ReviewRefParser.parseForEachRefOutput(output, "refs/review/")
+            assertEquals(1, parsed.size)
+            val ref = parsed.single()
+            assertEquals(ReviewState.REWORK, ref.state)
+            assertEquals("fix-usb", ref.slug)
+            assertEquals("Still hangs on unplug. Add a read timeout.", ref.reworkReason)
+
+            val prompt = ReviewRefParser.buildAgentReworkPrompt("origin", "refs/review/", "fix-usb", "Add a read timeout.")
+            assertTrue(prompt.contains("refs/review/rework/fix-usb"))
+            assertTrue(prompt.contains("refs/review/ready/fix-usb"))
+            assertTrue(prompt.contains("Add a read timeout."))
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
 }
+
 
