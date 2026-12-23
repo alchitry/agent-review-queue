@@ -4,13 +4,16 @@ import com.alchitry.agentreview.model.ChangedFile
 import com.alchitry.agentreview.model.FileChangeStatus
 import com.alchitry.agentreview.model.ReviewDetails
 import com.intellij.diff.DiffContentFactory
+import com.intellij.diff.DiffDialogHints
 import com.intellij.diff.DiffManager
 import com.intellij.diff.chains.SimpleDiffRequestChain
 import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileTypes.FileTypeManager
+import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.Task
@@ -20,6 +23,16 @@ import git4idea.repo.GitRepository
 
 @Service(Service.Level.PROJECT)
 class ReviewDiffService(private val project: Project) {
+
+    private val logger = Logger.getInstance(ReviewDiffService::class.java)
+
+    private data class LoadedFileDiff(
+        val file: ChangedFile,
+        val leftText: String?,
+        val rightText: String?,
+        val leftTitle: String,
+        val rightTitle: String,
+    )
 
     fun showDiff(
         repo: GitRepository,
@@ -47,63 +60,97 @@ class ReviewDiffService(private val project: Project) {
             true,
         ) {
             override fun run(indicator: ProgressIndicator) {
-                val refService = ReviewRefService.getInstance(project)
-                val contentFactory = DiffContentFactory.getInstance()
-                val fileTypeManager = FileTypeManager.getInstance()
-                val baseRev = details.mergeBaseSha ?: details.baseRef
-                val headRev = details.ref.commitHash
+                try {
+                    val refService = ReviewRefService.getInstance(project)
+                    val baseRev = details.mergeBaseSha ?: details.baseRef
+                    val headRev = details.ref.commitHash
 
-                val requests = details.files.mapIndexed { idx, file ->
-                    indicator.checkCanceled()
-                    indicator.fraction = idx.toDouble() / details.files.size.coerceAtLeast(1)
-                    indicator.text2 = file.displayPath
+                    val loaded = details.files.mapIndexed { idx, file ->
+                        indicator.checkCanceled()
+                        indicator.fraction = idx.toDouble() / details.files.size.coerceAtLeast(1)
+                        indicator.text2 = file.displayPath
 
-                    val fileName = file.path.substringAfterLast('/')
-                    val fileType = fileTypeManager.getFileTypeByFileName(fileName)
-
-                    val leftContent = when (file.status) {
-                        FileChangeStatus.ADDED -> contentFactory.createEmpty()
-                        else -> {
-                            val leftPath = file.oldPath ?: file.path
-                            val text = refService.readFileAtRevision(repo, baseRev, leftPath)
-                            if (text != null) {
-                                contentFactory.create(project, text, fileType)
-                            } else {
-                                contentFactory.createEmpty()
-                            }
+                        val leftText = when (file.status) {
+                            FileChangeStatus.ADDED -> null
+                            else -> refService.readFileAtRevision(repo, baseRev, file.oldPath ?: file.path)
                         }
+                        val rightText = when (file.status) {
+                            FileChangeStatus.DELETED -> null
+                            else -> refService.readFileAtRevision(repo, headRev, file.path)
+                        }
+
+                        LoadedFileDiff(
+                            file = file,
+                            leftText = leftText,
+                            rightText = rightText,
+                            leftTitle = "${details.baseRef} (${baseRev.take(7)}) — ${file.oldPath ?: file.path}",
+                            rightTitle = "${details.ref.relativePath} (${details.ref.shortHash}) — ${file.path}",
+                        )
                     }
 
-                    val rightContent = when (file.status) {
-                        FileChangeStatus.DELETED -> contentFactory.createEmpty()
-                        else -> {
-                            val text = refService.readFileAtRevision(repo, headRev, file.path)
-                            if (text != null) {
-                                contentFactory.create(project, text, fileType)
-                            } else {
-                                contentFactory.createEmpty()
+                    // Create DiffContent / Document objects on the EDT to satisfy strict platform threading checks.
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        try {
+                            val contentFactory = DiffContentFactory.getInstance()
+                            val fileTypeManager = FileTypeManager.getInstance()
+
+                            val requests = loaded.map { item ->
+                                val fileName = item.file.path.substringAfterLast('/')
+                                val detectedType = fileTypeManager.getFileTypeByFileName(fileName)
+                                val safeType = if (detectedType.isBinary) PlainTextFileType.INSTANCE else detectedType
+
+                                val leftContent = if (item.leftText != null) {
+                                    if (detectedType.isBinary) {
+                                        contentFactory.create(project, "[Binary file: ${item.file.oldPath ?: item.file.path}]", PlainTextFileType.INSTANCE)
+                                    } else {
+                                        contentFactory.create(project, item.leftText, safeType)
+                                    }
+                                } else {
+                                    contentFactory.createEmpty()
+                                }
+
+                                val rightContent = if (item.rightText != null) {
+                                    if (detectedType.isBinary) {
+                                        contentFactory.create(project, "[Binary file: ${item.file.path}]", PlainTextFileType.INSTANCE)
+                                    } else {
+                                        contentFactory.create(project, item.rightText, safeType)
+                                    }
+                                } else {
+                                    contentFactory.createEmpty()
+                                }
+
+                                SimpleDiffRequest(
+                                    "Agent Review: ${item.file.displayPath}",
+                                    leftContent,
+                                    rightContent,
+                                    item.leftTitle,
+                                    item.rightTitle,
+                                )
                             }
+
+                            val chain = SimpleDiffRequestChain(requests)
+                            chain.index = initialIndex
+                            DiffManager.getInstance().showDiff(project, chain, DiffDialogHints.DEFAULT)
+                        } catch (t: Throwable) {
+                            logger.warn("Error opening Agent Review diff viewer", t)
+                            Messages.showErrorDialog(
+                                project,
+                                "${t.javaClass.simpleName}: ${t.message ?: "Failed to open diff viewer"}",
+                                "Agent Review Diff Error",
+                            )
                         }
                     }
-
-                    val leftTitle = "${details.baseRef} (${baseRev.take(7)}) — ${file.oldPath ?: file.path}"
-                    val rightTitle = "${details.ref.relativePath} (${details.ref.shortHash}) — ${file.path}"
-
-                    SimpleDiffRequest(
-                        "Agent Review: ${file.displayPath}",
-                        leftContent,
-                        rightContent,
-                        leftTitle,
-                        rightTitle,
-                    )
-                }
-
-                val chain = SimpleDiffRequestChain(requests)
-                chain.index = initialIndex
-
-                ApplicationManager.getApplication().invokeLater {
-                    if (!project.isDisposed) {
-                        DiffManager.getInstance().showDiff(project, chain, com.intellij.diff.DiffDialogHints.DEFAULT)
+                } catch (t: Throwable) {
+                    logger.warn("Error loading diff contents for ${details.ref.relativePath}", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(
+                                project,
+                                "${t.javaClass.simpleName}: ${t.message ?: "Failed to load diff"}",
+                                "Agent Review Diff Error",
+                            )
+                        }
                     }
                 }
             }
