@@ -296,6 +296,15 @@ class AgentReviewPanel(
             add(JMenuItem("Checkout & Open Window", AllIcons.Nodes.Folder).apply {
                 addActionListener { checkoutSelectedInWorktree(force = false, openWindowAfter = true) }
             })
+            if (currentWorktreeStatus?.exists == true) {
+                val configured = settings.state.runCommand.trim().ifEmpty { "cargo test" }
+                add(JMenuItem("Run ($configured)", AllIcons.Actions.Execute).apply {
+                    addActionListener { runConfiguredCommand(promptForCommand = false) }
+                })
+                add(JMenuItem("Run Custom Command...", AllIcons.Actions.Execute).apply {
+                    addActionListener { runConfiguredCommand(promptForCommand = true) }
+                })
+            }
             addSeparator()
             if (ref.state != ReviewState.APPROVED) {
                 add(JMenuItem("Approve (Queue for Batch Merge)", AllIcons.Actions.Checked).apply {
@@ -454,6 +463,8 @@ class AgentReviewPanel(
         checkoutButton.isEnabled = hasRef
         openWindowButton.isEnabled = hasRef || currentWorktreeStatus?.exists == true
         runCommandButton.isEnabled = currentWorktreeStatus?.exists == true
+        val configuredCmd = settings.state.runCommand.trim().ifEmpty { "cargo test" }
+        runCommandButton.toolTipText = "Run '$configuredCmd' in review worktree (configure in Settings → Tools → Agent Review Queue)"
         approveButton.isVisible = ref == null || ref.state != ReviewState.APPROVED
         approveButton.isEnabled = ref != null && ref.state != ReviewState.APPROVED
         reworkButton.isEnabled = hasRef
@@ -818,32 +829,55 @@ class AgentReviewPanel(
         })
     }
 
-    private fun runConfiguredCommand() {
+    private fun runConfiguredCommand(promptForCommand: Boolean = false) {
         val repo = refService.primaryRepository() ?: return
-        val status = worktreeService.inspectStatus(repo, allRefs)
-        if (!status.exists) {
-            Messages.showInfoMessage(
-                project,
-                "Check out a review ref into the review worktree first before running commands.",
-                "Review Worktree Not Created",
-            )
-            return
-        }
 
-        val defaultCmd = settings.state.runCommand.trim().ifEmpty { "cargo test" }
-        val command = Messages.showInputDialog(
+        ProgressManager.getInstance().run(object : Task.Backgroundable(
             project,
-            "Command to run in ${status.path}:",
-            "Run in Review Worktree",
-            AllIcons.Actions.Execute,
-            defaultCmd,
-            null,
-        ) ?: return
+            "Preparing review worktree command...",
+            false,
+        ) {
+            override fun run(indicator: ProgressIndicator) {
+                val status = worktreeService.inspectStatus(repo, allRefs)
+                ApplicationManager.getApplication().invokeLater {
+                    if (project.isDisposed) return@invokeLater
+                    currentWorktreeStatus = status
+                    updateWorktreeStatusBar(status)
+                    updateQuickButtons()
 
-        if (command.isBlank()) return
-        settings.state.runCommand = command.trim()
-        val label = status.matchedRef?.slug ?: status.currentSha?.take(7) ?: "review"
-        worktreeService.runCommandInWorktree(repo, command, "Review ($label): $command")
+                    if (!status.exists) {
+                        Messages.showInfoMessage(
+                            project,
+                            "Check out a review ref into the review worktree first before running commands.",
+                            "Review Worktree Not Created",
+                        )
+                        return@invokeLater
+                    }
+
+                    val configured = settings.state.runCommand.trim()
+                    val command = if (promptForCommand || configured.isEmpty()) {
+                        val defaultCmd = configured.ifEmpty { "cargo test" }
+                        val entered = Messages.showInputDialog(
+                            project,
+                            "Command to run in ${status.path}:",
+                            "Run in Review Worktree",
+                            AllIcons.Actions.Execute,
+                            defaultCmd,
+                            null,
+                        ) ?: return@invokeLater
+                        if (entered.isBlank()) return@invokeLater
+                        settings.state.runCommand = entered.trim()
+                        updateQuickButtons()
+                        entered.trim()
+                    } else {
+                        configured
+                    }
+
+                    val label = status.matchedRef?.slug ?: status.currentSha?.take(7) ?: "review"
+                    worktreeService.runCommandInWorktree(repo, command, "Review ($label): $command")
+                }
+            }
+        })
     }
 
     private fun requestReworkForSelected() {
@@ -1384,8 +1418,13 @@ class AgentReviewPanel(
     }
 
     private inner class RunCommandAction :
-        AnAction("Run Command in Worktree", "Run test/build command inside the review worktree", AllIcons.Actions.Execute) {
-        override fun actionPerformed(e: AnActionEvent) = runConfiguredCommand()
+        AnAction("Run Command in Worktree", "Run configured command inside the review worktree", AllIcons.Actions.Execute) {
+        override fun actionPerformed(e: AnActionEvent) = runConfiguredCommand(promptForCommand = false)
+        override fun update(e: AnActionEvent) {
+            val cmd = settings.state.runCommand.trim().ifEmpty { "cargo test" }
+            e.presentation.description = "Run '$cmd' inside the review worktree"
+            e.presentation.isEnabled = currentWorktreeStatus?.exists == true
+        }
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
     }
 
@@ -1454,6 +1493,7 @@ class AgentReviewPanel(
         AnAction("Settings", "Configure Agent Review Queue settings", AllIcons.General.Settings) {
         override fun actionPerformed(e: AnActionEvent) {
             ShowSettingsUtil.getInstance().showSettingsDialog(project, AgentReviewConfigurable::class.java)
+            updateQuickButtons()
         }
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
     }

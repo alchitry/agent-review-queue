@@ -53,7 +53,7 @@ class AgentReviewConfigurable(private val project: Project) : BoundConfigurable(
                 row("Quick run/test command:") {
                     textField()
                         .bindText(state::runCommand)
-                        .comment("Command executed inside the review worktree (e.g. cargo test, cargo run)")
+                        .comment("Executed immediately when clicking Run in the review worktree (e.g. cargo run, cargo test)")
                         .align(AlignX.FILL)
                 }
             }
