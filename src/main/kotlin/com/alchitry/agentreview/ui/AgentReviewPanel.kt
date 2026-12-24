@@ -165,7 +165,7 @@ class AgentReviewPanel(
         addActionListener { openDiffForSelected(null) }
     }
     private val checkoutButton = JButton("Checkout in Worktree", AllIcons.Actions.CheckOut).apply {
-        addActionListener { checkoutSelectedInWorktree(force = false, openWindowAfter = false) }
+        addActionListener { checkoutSelectedInWorktree() }
     }
     private val openWindowButton = JButton("Open Window", AllIcons.Nodes.Folder).apply {
         addActionListener { openWorktreeWindow() }
@@ -331,20 +331,18 @@ class AgentReviewPanel(
                 addActionListener { openDiffForSelected(null) }
             })
             add(JMenuItem("Checkout in Worktree", AllIcons.Actions.CheckOut).apply {
-                addActionListener { checkoutSelectedInWorktree(force = false, openWindowAfter = false) }
+                addActionListener { checkoutSelectedInWorktree() }
             })
             add(JMenuItem("Checkout & Open Window", AllIcons.Nodes.Folder).apply {
-                addActionListener { checkoutSelectedInWorktree(force = false, openWindowAfter = true) }
+                addActionListener { openWorktreeWindow() }
             })
-            if (currentWorktreeStatus?.exists == true) {
-                val configured = settings.state.runCommand.trim().ifEmpty { "cargo test" }
-                add(JMenuItem("Run ($configured)", AllIcons.Actions.Execute).apply {
-                    addActionListener { runConfiguredCommand(promptForCommand = false) }
-                })
-                add(JMenuItem("Run Custom Command...", AllIcons.Actions.Execute).apply {
-                    addActionListener { runConfiguredCommand(promptForCommand = true) }
-                })
-            }
+            val configured = settings.state.runCommand.trim().ifEmpty { "cargo test" }
+            add(JMenuItem("Run ($configured)", AllIcons.Actions.Execute).apply {
+                addActionListener { runConfiguredCommand(promptForCommand = false) }
+            })
+            add(JMenuItem("Run Custom Command...", AllIcons.Actions.Execute).apply {
+                addActionListener { runConfiguredCommand(promptForCommand = true) }
+            })
             addSeparator()
             if (ref.state != ReviewState.APPROVED) {
                 add(JMenuItem("Approve (Queue for Batch Merge)", AllIcons.Actions.Checked).apply {
@@ -561,9 +559,10 @@ class AgentReviewPanel(
         diffButton.isEnabled = currentDetails != null
         checkoutButton.isEnabled = hasRef
         openWindowButton.isEnabled = hasRef || currentWorktreeStatus?.exists == true
-        runCommandButton.isEnabled = currentWorktreeStatus?.exists == true
+        openWindowButton.toolTipText = "Check out the selected ref (if needed) and open the review worktree in a separate window"
+        runCommandButton.isEnabled = hasRef || currentWorktreeStatus?.exists == true
         val configuredCmd = settings.state.runCommand.trim().ifEmpty { "cargo test" }
-        runCommandButton.toolTipText = "Run '$configuredCmd' in review worktree (configure in Settings → Tools → Agent Review Queue)"
+        runCommandButton.toolTipText = "Check out the selected ref (if needed) and run '$configuredCmd' in review worktree (configure in Settings → Tools → Agent Review Queue)"
         approveButton.isVisible = ref == null || ref.state != ReviewState.APPROVED
         approveButton.isEnabled = ref != null && ref.state != ReviewState.APPROVED
         reworkButton.isEnabled = hasRef
@@ -791,15 +790,27 @@ class AgentReviewPanel(
         diffService.showDiff(repo, details, initialFile)
     }
 
-    private fun checkoutSelectedInWorktree(force: Boolean = false, openWindowAfter: Boolean = false) {
-        val repo = refService.primaryRepository()
-        if (repo == null) {
-            Messages.showErrorDialog(project, "No Git repository detected in this project.", "Worktree Checkout Failed")
-            return
-        }
+    private fun checkoutSelectedInWorktree(
+        force: Boolean = false,
+        onSuccess: ((WorktreeStatus) -> Unit)? = null,
+    ) {
         val ref = selectedRef()
         if (ref == null) {
             Messages.showInfoMessage(project, "Select a review ref first.", "Checkout in Worktree")
+            return
+        }
+        checkoutRefInWorktree(ref, force = force, showSuccessNotification = onSuccess == null, onSuccess = onSuccess)
+    }
+
+    private fun checkoutRefInWorktree(
+        ref: ReviewRef,
+        force: Boolean = false,
+        showSuccessNotification: Boolean = true,
+        onSuccess: ((WorktreeStatus) -> Unit)? = null,
+    ) {
+        val repo = refService.primaryRepository()
+        if (repo == null) {
+            Messages.showErrorDialog(project, "No Git repository detected in this project.", "Worktree Checkout Failed")
             return
         }
 
@@ -828,7 +839,12 @@ class AgentReviewPanel(
                                 Messages.getWarningIcon(),
                             )
                             if (choice == Messages.YES) {
-                                checkoutSelectedInWorktree(force = true, openWindowAfter = openWindowAfter)
+                                checkoutRefInWorktree(
+                                    ref = ref,
+                                    force = true,
+                                    showSuccessNotification = showSuccessNotification,
+                                    onSuccess = onSuccess,
+                                )
                             }
                         }
                         return
@@ -844,9 +860,9 @@ class AgentReviewPanel(
                         updateQuickButtons()
 
                         if (res.success) {
-                            if (openWindowAfter) {
-                                worktreeService.openWorktreeInIdeWindow(repo)
-                            } else {
+                            if (onSuccess != null) {
+                                onSuccess(updatedStatus)
+                            } else if (showSuccessNotification) {
                                 val notification = NotificationGroupManager.getInstance()
                                     .getNotificationGroup("Agent Review Queue")
                                     .createNotification(
@@ -875,7 +891,12 @@ class AgentReviewPanel(
                                     Messages.getWarningIcon(),
                                 )
                                 if (retry == Messages.YES) {
-                                    checkoutSelectedInWorktree(force = true, openWindowAfter = openWindowAfter)
+                                    checkoutRefInWorktree(
+                                        ref = ref,
+                                        force = true,
+                                        showSuccessNotification = showSuccessNotification,
+                                        onSuccess = onSuccess,
+                                    )
                                 }
                             } else {
                                 Messages.showErrorDialog(project, err, "Worktree Checkout Failed")
@@ -898,8 +919,13 @@ class AgentReviewPanel(
         })
     }
 
+    private fun isRefCheckedOut(status: WorktreeStatus, ref: ReviewRef): Boolean =
+        status.exists && status.currentSha.equals(ref.commitHash, ignoreCase = true)
+
     private fun openWorktreeWindow() {
         val repo = refService.primaryRepository() ?: return
+        val ref = selectedRef()
+
         ProgressManager.getInstance().run(object : Task.Backgroundable(
             project,
             "Opening review worktree...",
@@ -911,19 +937,25 @@ class AgentReviewPanel(
                     if (project.isDisposed) return@invokeLater
                     currentWorktreeStatus = status
                     updateWorktreeStatusBar(status)
-                    if (!status.exists) {
-                        val ref = selectedRef()
-                        if (ref == null) {
+                    tableModel.setCheckedOutSha(status.currentSha)
+                    updateQuickButtons()
+
+                    when {
+                        ref != null && !isRefCheckedOut(status, ref) -> {
+                            checkoutRefInWorktree(ref, force = false, showSuccessNotification = false) {
+                                worktreeService.openWorktreeInIdeWindow(repo)
+                            }
+                        }
+                        status.exists -> {
+                            worktreeService.openWorktreeInIdeWindow(repo)
+                        }
+                        else -> {
                             Messages.showInfoMessage(
                                 project,
-                                "Select a review ref and check it out first to create the review worktree.",
+                                "Select a review ref first to create the review worktree.",
                                 "Review Worktree Not Created",
                             )
-                            return@invokeLater
                         }
-                        checkoutSelectedInWorktree(force = false, openWindowAfter = true)
-                    } else {
-                        worktreeService.openWorktreeInIdeWindow(repo)
                     }
                 }
             }
@@ -932,6 +964,32 @@ class AgentReviewPanel(
 
     private fun runConfiguredCommand(promptForCommand: Boolean = false) {
         val repo = refService.primaryRepository() ?: return
+        val ref = selectedRef()
+        val wtPath = worktreeService.worktreePath(repo)
+
+        val configured = settings.state.runCommand.trim()
+        val command = if (promptForCommand || configured.isEmpty()) {
+            val defaultCmd = configured.ifEmpty { "cargo test" }
+            val entered = Messages.showInputDialog(
+                project,
+                "Command to run in $wtPath:",
+                "Run in Review Worktree",
+                AllIcons.Actions.Execute,
+                defaultCmd,
+                null,
+            ) ?: return
+            if (entered.isBlank()) return
+            settings.state.runCommand = entered.trim()
+            updateQuickButtons()
+            entered.trim()
+        } else {
+            configured
+        }
+
+        fun launchInWorktree(wtStatus: WorktreeStatus) {
+            val label = ref?.slug ?: wtStatus.matchedRef?.slug ?: wtStatus.currentSha?.take(7) ?: "review"
+            worktreeService.runCommandInWorktree(repo, command, "Review ($label): $command")
+        }
 
         ProgressManager.getInstance().run(object : Task.Backgroundable(
             project,
@@ -944,38 +1002,26 @@ class AgentReviewPanel(
                     if (project.isDisposed) return@invokeLater
                     currentWorktreeStatus = status
                     updateWorktreeStatusBar(status)
+                    tableModel.setCheckedOutSha(status.currentSha)
                     updateQuickButtons()
 
-                    if (!status.exists) {
-                        Messages.showInfoMessage(
-                            project,
-                            "Check out a review ref into the review worktree first before running commands.",
-                            "Review Worktree Not Created",
-                        )
-                        return@invokeLater
+                    when {
+                        ref != null && !isRefCheckedOut(status, ref) -> {
+                            checkoutRefInWorktree(ref, force = false, showSuccessNotification = false) { updatedStatus ->
+                                launchInWorktree(updatedStatus)
+                            }
+                        }
+                        status.exists -> {
+                            launchInWorktree(status)
+                        }
+                        else -> {
+                            Messages.showInfoMessage(
+                                project,
+                                "Select a review ref first to check out into the review worktree before running commands.",
+                                "Review Worktree Not Created",
+                            )
+                        }
                     }
-
-                    val configured = settings.state.runCommand.trim()
-                    val command = if (promptForCommand || configured.isEmpty()) {
-                        val defaultCmd = configured.ifEmpty { "cargo test" }
-                        val entered = Messages.showInputDialog(
-                            project,
-                            "Command to run in ${status.path}:",
-                            "Run in Review Worktree",
-                            AllIcons.Actions.Execute,
-                            defaultCmd,
-                            null,
-                        ) ?: return@invokeLater
-                        if (entered.isBlank()) return@invokeLater
-                        settings.state.runCommand = entered.trim()
-                        updateQuickButtons()
-                        entered.trim()
-                    } else {
-                        configured
-                    }
-
-                    val label = status.matchedRef?.slug ?: status.currentSha?.take(7) ?: "review"
-                    worktreeService.runCommandInWorktree(repo, command, "Review ($label): $command")
                 }
             }
         })
@@ -1521,7 +1567,7 @@ class AgentReviewPanel(
 
     private inner class CheckoutWorktreeAction :
         AnAction("Checkout in Review Worktree", "Check out selected ref in persistent review worktree", AllIcons.Actions.CheckOut) {
-        override fun actionPerformed(e: AnActionEvent) = checkoutSelectedInWorktree(force = false, openWindowAfter = false)
+        override fun actionPerformed(e: AnActionEvent) = checkoutSelectedInWorktree()
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = selectedRef() != null
         }
@@ -1529,18 +1575,21 @@ class AgentReviewPanel(
     }
 
     private inner class OpenWorktreeWindowAction :
-        AnAction("Open Review Worktree Window", "Open the persistent review worktree in a separate IDE window", AllIcons.Nodes.Folder) {
+        AnAction("Open Review Worktree Window", "Check out selected ref (if needed) and open the review worktree in a separate IDE window", AllIcons.Nodes.Folder) {
         override fun actionPerformed(e: AnActionEvent) = openWorktreeWindow()
+        override fun update(e: AnActionEvent) {
+            e.presentation.isEnabled = selectedRef() != null || currentWorktreeStatus?.exists == true
+        }
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
     }
 
     private inner class RunCommandAction :
-        AnAction("Run Command in Worktree", "Run configured command inside the review worktree", AllIcons.Actions.Execute) {
+        AnAction("Run Command in Worktree", "Check out selected ref (if needed) and run configured command inside the review worktree", AllIcons.Actions.Execute) {
         override fun actionPerformed(e: AnActionEvent) = runConfiguredCommand(promptForCommand = false)
         override fun update(e: AnActionEvent) {
             val cmd = settings.state.runCommand.trim().ifEmpty { "cargo test" }
-            e.presentation.description = "Run '$cmd' inside the review worktree"
-            e.presentation.isEnabled = currentWorktreeStatus?.exists == true
+            e.presentation.description = "Check out selected ref (if needed) and run '$cmd' inside the review worktree"
+            e.presentation.isEnabled = selectedRef() != null || currentWorktreeStatus?.exists == true
         }
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
     }
