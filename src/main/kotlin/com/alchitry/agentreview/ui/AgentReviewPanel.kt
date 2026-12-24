@@ -36,9 +36,11 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.SimpleToolWindowPanel
 import com.intellij.ui.ColoredListCellRenderer
 import com.intellij.ui.ColoredTableCellRenderer
+import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
 import com.intellij.ui.SimpleTextAttributes
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBList
 import com.intellij.ui.components.JBPanel
@@ -65,6 +67,7 @@ import javax.swing.JTable
 import javax.swing.ListSelectionModel
 import javax.swing.RowSorter
 import javax.swing.SortOrder
+import javax.swing.event.DocumentEvent
 import javax.swing.table.AbstractTableModel
 import javax.swing.table.TableRowSorter
 
@@ -101,6 +104,9 @@ class AgentReviewPanel(
     private var currentFilter: QueueFilter = QueueFilter.READY
     private var currentDetails: ReviewDetails? = null
     private var currentWorktreeStatus: WorktreeStatus? = null
+    private val reworkDrafts = mutableMapOf<String, String>()
+    private var activeDraftSlug: String? = null
+    private var updatingNotesProgrammatically = false
 
     private val tableModel = ReviewTableModel()
     private val refsTable = JBTable(tableModel)
@@ -138,6 +144,21 @@ class AgentReviewPanel(
     }
     private val filesListModel = DefaultListModel<ChangedFile>()
     private val filesList = JBList(filesListModel)
+    private val reworkNotesLabel = JBLabel("Rework notes (optional):").apply {
+        border = JBUI.Borders.empty(4, 8, 2, 8)
+    }
+    private val reworkNotesArea = JBTextArea(3, 40).apply {
+        lineWrap = true
+        wrapStyleWord = true
+        border = JBUI.Borders.empty(6)
+        emptyText.text = "Jot down rework notes while inspecting code (saved per ref)..."
+        isEnabled = false
+    }
+    private val copyReworkPromptCheckBox = JBCheckBox("Copy agent prompt", true)
+    private val clearNotesButton = JButton("Clear").apply {
+        isEnabled = false
+        addActionListener { clearReworkNotesForActiveRef() }
+    }
     private val statusBarLabel = JBLabel("Review worktree: checking...")
 
     private val diffButton = JButton("Diff", AllIcons.Actions.Diff).apply {
@@ -155,7 +176,8 @@ class AgentReviewPanel(
     private val approveButton = JButton("Approve", AllIcons.Actions.Checked).apply {
         addActionListener { moveSelectedToState(ReviewState.APPROVED) }
     }
-    private val reworkButton = JButton("Needs Rework...", AllIcons.Actions.Undo).apply {
+    private val reworkButton = JButton("Needs Rework", AllIcons.Actions.Undo).apply {
+        toolTipText = "Move selected ref to rework/ and attach any notes entered above"
         addActionListener { requestReworkForSelected() }
     }
     private val markReadyButton = JButton("Mark Ready", AllIcons.Actions.Forward).apply {
@@ -182,6 +204,7 @@ class AgentReviewPanel(
         configureToolbar()
         configureTable()
         configureFilesList()
+        configureReworkNotes()
         buildLayout()
         updateQuickButtons()
 
@@ -194,6 +217,22 @@ class AgentReviewPanel(
         }
 
         refreshFromLocalAndRemote(fetchRemote = false)
+    }
+
+    private fun configureReworkNotes() {
+        reworkNotesArea.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                if (updatingNotesProgrammatically) return
+                val slug = activeDraftSlug ?: return
+                val text = reworkNotesArea.text
+                if (text.isBlank()) {
+                    reworkDrafts.remove(slug)
+                } else {
+                    reworkDrafts[slug] = text
+                }
+                updateReworkNotesHeader(selectedRef())
+            }
+        })
     }
 
     private fun configureToolbar() {
@@ -256,6 +295,7 @@ class AgentReviewPanel(
         refsTable.selectionModel.addListSelectionListener { e ->
             if (!e.valueIsAdjusting) {
                 val ref = selectedRef()
+                syncReworkNotesForSelection(ref)
                 updateQuickButtons()
                 if (ref != null) {
                     loadDetailsFor(ref)
@@ -311,7 +351,7 @@ class AgentReviewPanel(
                     addActionListener { moveSelectedToState(ReviewState.APPROVED) }
                 })
             }
-            add(JMenuItem("Mark as Needs Rework...", AllIcons.Actions.Undo).apply {
+            add(JMenuItem("Mark as Needs Rework", AllIcons.Actions.Undo).apply {
                 addActionListener { requestReworkForSelected() }
             })
             if (ref.state != ReviewState.READY) {
@@ -413,12 +453,11 @@ class AgentReviewPanel(
             add(openWindowButton)
             add(runCommandButton)
             add(approveButton)
-            add(reworkButton)
             add(markReadyButton)
             add(promoteButton)
         }
 
-        val detailsBodySplitter = JBSplitter(true, 0.38f).apply {
+        val detailsBodySplitter = JBSplitter(true, 0.42f).apply {
             firstComponent = JBScrollPane(commitBodyArea)
             secondComponent = JBPanel<JBPanel<*>>(BorderLayout()).apply {
                 add(JBLabel("Changed files (double-click to view diff):").apply {
@@ -428,13 +467,30 @@ class AgentReviewPanel(
             }
         }
 
+        val reworkControlsRow = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.LEFT, 6, 4)).apply {
+            add(reworkButton)
+            add(clearNotesButton)
+            add(copyReworkPromptCheckBox)
+        }
+
+        val reworkNotesPanel = JBPanel<JBPanel<*>>(BorderLayout()).apply {
+            add(reworkNotesLabel, BorderLayout.NORTH)
+            add(JBScrollPane(reworkNotesArea), BorderLayout.CENTER)
+            add(reworkControlsRow, BorderLayout.SOUTH)
+        }
+
+        val rightBodySplitter = JBSplitter(true, 0.70f).apply {
+            firstComponent = detailsBodySplitter
+            secondComponent = reworkNotesPanel
+        }
+
         val rightPane = JBPanel<JBPanel<*>>(BorderLayout()).apply {
             val top = JBPanel<JBPanel<*>>(BorderLayout()).apply {
                 add(headerPanel, BorderLayout.NORTH)
                 add(quickButtons, BorderLayout.SOUTH)
             }
             add(top, BorderLayout.NORTH)
-            add(detailsBodySplitter, BorderLayout.CENTER)
+            add(rightBodySplitter, BorderLayout.CENTER)
         }
 
         val mainSplitter = JBSplitter(false, 0.48f).apply {
@@ -454,6 +510,49 @@ class AgentReviewPanel(
         setContent(contentRoot)
     }
 
+    private fun syncReworkNotesForSelection(ref: ReviewRef?) {
+        updatingNotesProgrammatically = true
+        try {
+            activeDraftSlug = ref?.slug
+            if (ref == null) {
+                reworkNotesArea.text = ""
+                reworkNotesArea.isEnabled = false
+            } else {
+                reworkNotesArea.text = reworkDrafts[ref.slug].orEmpty()
+                reworkNotesArea.isEnabled = true
+            }
+            updateReworkNotesHeader(ref)
+        } finally {
+            updatingNotesProgrammatically = false
+        }
+    }
+
+    private fun updateReworkNotesHeader(ref: ReviewRef?) {
+        if (ref == null) {
+            reworkNotesLabel.text = "Rework notes (select a ref to take notes):"
+            clearNotesButton.isEnabled = false
+            return
+        }
+        val hasDraft = reworkNotesArea.text.isNotBlank()
+        clearNotesButton.isEnabled = hasDraft
+        val draftTag = if (hasDraft) " • unsent draft" else ""
+        reworkNotesLabel.text = "Rework notes for ${ref.slug} (optional — non-blocking)$draftTag:"
+    }
+
+    private fun clearReworkNotesForActiveRef() {
+        val slug = activeDraftSlug
+        if (slug != null) {
+            reworkDrafts.remove(slug)
+        }
+        updatingNotesProgrammatically = true
+        try {
+            reworkNotesArea.text = ""
+        } finally {
+            updatingNotesProgrammatically = false
+        }
+        updateReworkNotesHeader(selectedRef())
+    }
+
     private fun updateQuickButtons() {
         val ref = selectedRef()
         val hasRef = ref != null
@@ -468,13 +567,14 @@ class AgentReviewPanel(
         approveButton.isVisible = ref == null || ref.state != ReviewState.APPROVED
         approveButton.isEnabled = ref != null && ref.state != ReviewState.APPROVED
         reworkButton.isEnabled = hasRef
-        reworkButton.text = if (ref?.state == ReviewState.REWORK) "Update Rework Note..." else "Needs Rework..."
+        reworkButton.text = if (ref?.state == ReviewState.REWORK) "Add Rework Note" else "Needs Rework"
         markReadyButton.isVisible = ref != null && ref.state != ReviewState.READY
         markReadyButton.isEnabled = ref != null && ref.state != ReviewState.READY
         promoteButton.isEnabled = hasRef
 
         integrateApprovedButton.text = "Integrate Approved ($approvedCount)..."
         integrateApprovedButton.isEnabled = approvedCount > 0
+        updateReworkNotesHeader(ref)
     }
 
     private fun selectedRef(): ReviewRef? {
@@ -661,6 +761,7 @@ class AgentReviewPanel(
         warningBanner.isVisible = false
         commitBodyArea.text = ""
         filesListModel.clear()
+        syncReworkNotesForSelection(null)
     }
 
     private fun updateWorktreeStatusBar(status: WorktreeStatus) {
@@ -884,12 +985,14 @@ class AgentReviewPanel(
         val repo = refService.primaryRepository() ?: return
         val ref = selectedRef() ?: return
 
-        val dialog = RequestReworkDialog(project, ref, settings.normalizedRefPrefix)
-        if (!dialog.showAndGet()) return
+        val feedback = reworkNotesArea.text.trim().takeIf { it.isNotEmpty() }
+        if (ref.state == ReviewState.REWORK && feedback == null) {
+            reworkNotesArea.requestFocusInWindow()
+            statusBarLabel.text = "Enter follow-up notes in the Rework Notes box before clicking Add Rework Note."
+            return
+        }
 
-        val feedback = dialog.feedback.takeIf { it.isNotBlank() }
-        val copyPrompt = dialog.copyPromptToClipboard
-
+        val copyPrompt = copyReworkPromptCheckBox.isSelected
         statusBarLabel.text = "Marking ${ref.slug} as needs rework..."
 
         ProgressManager.getInstance().run(object : Task.Backgroundable(
@@ -903,11 +1006,25 @@ class AgentReviewPanel(
                     ApplicationManager.getApplication().invokeLater {
                         if (project.isDisposed) return@invokeLater
                         if (res.success) {
+                            reworkDrafts.remove(ref.slug)
+                            if (activeDraftSlug == ref.slug) {
+                                updatingNotesProgrammatically = true
+                                try {
+                                    reworkNotesArea.text = ""
+                                } finally {
+                                    updatingNotesProgrammatically = false
+                                }
+                                updateReworkNotesHeader(selectedRef())
+                            }
                             if (copyPrompt) {
                                 copyReworkPrompt(ref, feedback, showNotification = false)
                             }
                             val msg = buildString {
-                                append("Moved ${ref.slug} to rework/${ref.slug}.")
+                                if (ref.state == ReviewState.REWORK) {
+                                    append("Added rework note to rework/${ref.slug}.")
+                                } else {
+                                    append("Moved ${ref.slug} to rework/${ref.slug}.")
+                                }
                                 if (copyPrompt) append(" Rework prompt copied to clipboard.")
                             }
                             notify("Marked as Needs Rework", msg, NotificationType.INFORMATION)
