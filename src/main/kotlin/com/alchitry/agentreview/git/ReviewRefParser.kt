@@ -323,9 +323,27 @@ object ReviewRefParser {
                 appendLine("   - `git merge --no-ff ${ref.commitHash} -m \"Merge ${ref.slug}: ${ref.subject.replace("\"", "'")}\"`")
             }
             appendLine("4. Run all formatting, lint, and test checks for the repository.")
-            appendLine("5. Push the integrated result for final desktop smoke testing:")
-            appendLine("   `git push -f $cleanRemote HEAD:$targetReadyRef`")
-            append("   (Do not delete the individual `approved/*` refs yet so they remain easy to reference until the batch PR is merged.)")
+            appendLine("5. Push the integrated batch for final desktop smoke testing and move the integrated refs to `merged/` (clearing them from `Approved` for easy cleanup):")
+            val moveSpecs = refs.mapNotNull { ref ->
+                val mergedRef = buildRemoteRefPath(remotePrefix, ReviewState.MERGED, ref.slug)
+                if (ref.remoteRefName == mergedRef) {
+                    null
+                } else {
+                    "${ref.commitHash}:$mergedRef :${ref.remoteRefName}"
+                }
+            }
+            if (moveSpecs.isEmpty()) {
+                append("   `git push -f $cleanRemote HEAD:$targetReadyRef`")
+            } else {
+                appendLine("   ```bash")
+                appendLine("   git push -f $cleanRemote \\")
+                appendLine("     HEAD:$targetReadyRef \\")
+                moveSpecs.forEachIndexed { idx, spec ->
+                    val continuation = if (idx < moveSpecs.lastIndex) " \\" else ""
+                    appendLine("     $spec$continuation")
+                }
+                append("   ```")
+            }
         }
     }
 }

@@ -315,7 +315,9 @@ class ReviewRefParserTest {
         assertTrue(prompt.contains("origin/rust-v2.1.0"))
         assertTrue(prompt.contains("refs/review/approved/pin-planner"))
         assertTrue(prompt.contains("refs/review/approved/serial-pro"))
-        assertTrue(prompt.contains("refs/review/ready/batch-1"))
+        assertTrue(prompt.contains("HEAD:refs/review/ready/batch-1"))
+        assertTrue(prompt.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:refs/review/merged/pin-planner :refs/review/approved/pin-planner"))
+        assertTrue(prompt.contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:refs/review/merged/serial-pro :refs/review/approved/serial-pro"))
     }
 
     @Test
