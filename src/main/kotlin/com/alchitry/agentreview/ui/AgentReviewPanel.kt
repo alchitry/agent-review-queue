@@ -52,6 +52,7 @@ import java.awt.BorderLayout
 import java.awt.FlowLayout
 import java.awt.Font
 import java.awt.datatransfer.StringSelection
+import java.awt.event.InputEvent
 import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
@@ -59,17 +60,20 @@ import java.awt.event.MouseEvent
 import javax.swing.BoxLayout
 import javax.swing.DefaultListModel
 import javax.swing.JButton
+import javax.swing.JComponent
 import javax.swing.JList
 import javax.swing.JMenuItem
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
 import javax.swing.JTable
+import javax.swing.KeyStroke
 import javax.swing.ListSelectionModel
 import javax.swing.RowSorter
 import javax.swing.SortOrder
 import javax.swing.event.DocumentEvent
 import javax.swing.table.AbstractTableModel
 import javax.swing.table.TableRowSorter
+import javax.swing.text.DefaultEditorKit
 
 private enum class QueueFilter(val label: String) {
     READY("Ready"),
@@ -220,6 +224,21 @@ class AgentReviewPanel(
     }
 
     private fun configureReworkNotes() {
+        // Ensure both Enter and Shift+Enter insert a newline and are consumed inside the text box
+        // instead of bubbling up to IDE shortcuts or buttons.
+        val notesInputMap = reworkNotesArea.getInputMap(JComponent.WHEN_FOCUSED)
+        notesInputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), DefaultEditorKit.insertBreakAction)
+        notesInputMap.put(
+            KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.SHIFT_DOWN_MASK),
+            DefaultEditorKit.insertBreakAction,
+        )
+
+        // Only submit rework via explicit button click, never via Enter.
+        reworkButton.isDefaultCapable = false
+        val buttonInputMap = reworkButton.getInputMap(JComponent.WHEN_FOCUSED)
+        buttonInputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), "none")
+        buttonInputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.SHIFT_DOWN_MASK), "none")
+
         reworkNotesArea.document.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) {
                 if (updatingNotesProgrammatically) return
@@ -513,10 +532,15 @@ class AgentReviewPanel(
         try {
             activeDraftSlug = ref?.slug
             if (ref == null) {
-                reworkNotesArea.text = ""
+                if (reworkNotesArea.text.isNotEmpty()) {
+                    reworkNotesArea.text = ""
+                }
                 reworkNotesArea.isEnabled = false
             } else {
-                reworkNotesArea.text = reworkDrafts[ref.slug].orEmpty()
+                val desired = reworkDrafts[ref.slug].orEmpty()
+                if (reworkNotesArea.text != desired) {
+                    reworkNotesArea.text = desired
+                }
                 reworkNotesArea.isEnabled = true
             }
             updateReworkNotesHeader(ref)
