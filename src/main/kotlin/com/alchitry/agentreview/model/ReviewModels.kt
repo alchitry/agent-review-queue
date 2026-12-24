@@ -7,7 +7,8 @@ enum class ReviewState(val segment: String, val displayName: String, val sortOrd
     APPROVED("approved", "Approved", 1),
     REWORK("rework", "Rework", 2),
     WIP("wip", "WIP", 3),
-    OTHER("", "Other", 4);
+    MERGED("merged", "Merged", 4),
+    OTHER("", "Other", 5);
 
     companion object {
         fun fromSegment(segment: String): ReviewState =
@@ -29,6 +30,7 @@ data class ReviewRef(
     val subject: String,
     val body: String,
     val trailers: Map<String, String> = emptyMap(),
+    val isMergedIntoBase: Boolean = false,
 ) {
     fun trailer(name: String): String? =
         trailers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value

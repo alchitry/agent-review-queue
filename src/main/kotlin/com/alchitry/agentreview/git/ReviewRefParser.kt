@@ -125,6 +125,17 @@ object ReviewRefParser {
             }
     }
 
+    fun applyMergedRefs(refs: List<ReviewRef>, mergedLocalRefs: Set<String>): List<ReviewRef> {
+        if (mergedLocalRefs.isEmpty()) return refs
+        return refs.map { ref ->
+            if (ref.localRefName in mergedLocalRefs) {
+                ref.copy(state = ReviewState.MERGED, isMergedIntoBase = true)
+            } else {
+                ref
+            }
+        }
+    }
+
     fun parseStateAndSlug(relativePath: String): Pair<ReviewState, String> {
         val clean = relativePath.trim('/')
         val slashIdx = clean.indexOf('/')

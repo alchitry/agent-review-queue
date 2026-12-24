@@ -78,6 +78,7 @@ import javax.swing.text.DefaultEditorKit
 private enum class QueueFilter(val label: String) {
     READY("Ready"),
     APPROVED("Approved"),
+    MERGED("Merged"),
     REWORK("Rework"),
     WIP("WIP"),
     ALL("All States");
@@ -87,6 +88,7 @@ private enum class QueueFilter(val label: String) {
     fun matches(ref: ReviewRef): Boolean = when (this) {
         READY -> ref.state == ReviewState.READY
         APPROVED -> ref.state == ReviewState.APPROVED
+        MERGED -> ref.state == ReviewState.MERGED
         ALL -> true
         WIP -> ref.state == ReviewState.WIP
         REWORK -> ref.state == ReviewState.REWORK
@@ -111,6 +113,7 @@ class AgentReviewPanel(
     private val reworkDrafts = mutableMapOf<String, String>()
     private var activeDraftSlug: String? = null
     private var updatingNotesProgrammatically = false
+    private var suppressingSelectionEvents = false
 
     private val tableModel = ReviewTableModel()
     private val refsTable = JBTable(tableModel)
@@ -123,6 +126,13 @@ class AgentReviewPanel(
         isOpaque = true
         background = JBColor(0xD1E7DD, 0x103B2A)
         foreground = JBColor(0x0F5132, 0x86EFAC)
+        border = JBUI.Borders.empty(6, 8)
+        isVisible = false
+    }
+    private val mergedBanner = JBLabel("Merged — safe to delete").apply {
+        isOpaque = true
+        background = JBColor(0xEDE9FE, 0x2E1A47)
+        foreground = JBColor(0x5B21B6, 0xD8B4FE)
         border = JBUI.Borders.empty(6, 8)
         isVisible = false
     }
@@ -190,10 +200,21 @@ class AgentReviewPanel(
     private val promoteButton = JButton("Promote...", AllIcons.Vcs.Push).apply {
         addActionListener { promoteSelectedToBranch() }
     }
+    private val deleteRefButton = JButton("Delete Ref", AllIcons.Actions.GC).apply {
+        toolTipText = "Delete this merged review ref from the remote"
+        isVisible = false
+        addActionListener { discardSelectedRef() }
+    }
     private val integrateApprovedButton = JButton("Integrate Approved (0)...", AllIcons.Vcs.Merge).apply {
         toolTipText = "Copy an integrator prompt or merge all approved refs into a single batch branch"
         isEnabled = false
         addActionListener { openBatchIntegrateDialog() }
+    }
+    private val cleanUpMergedButton = JButton("Clean Up Merged (0)...", AllIcons.Actions.GC).apply {
+        toolTipText = "Delete all merged review refs from the remote in one push"
+        isVisible = false
+        isEnabled = false
+        addActionListener { cleanUpMergedRefs() }
     }
 
     private val filterCombo = ComboBox(QueueFilter.entries.toTypedArray()).apply {
@@ -266,6 +287,7 @@ class AgentReviewPanel(
             add(MoveStateAction(ReviewState.APPROVED, "Approve", AllIcons.Actions.Checked))
             add(RequestReworkAction())
             add(MoveStateAction(ReviewState.READY, "Mark Ready", AllIcons.Actions.Forward))
+            add(MoveStateAction(ReviewState.MERGED, "Mark Merged", AllIcons.Vcs.Merge))
             add(PromoteBranchAction())
             add(PushWorktreeBackAction())
             add(DiscardRefAction())
@@ -281,6 +303,7 @@ class AgentReviewPanel(
         val toolbarWrapper = JBPanel<JBPanel<*>>(BorderLayout()).apply {
             add(actionToolbar.component, BorderLayout.CENTER)
             val rightPanel = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.RIGHT, 6, 2)).apply {
+                add(cleanUpMergedButton)
                 add(integrateApprovedButton)
                 add(JBLabel("Filter:"))
                 add(filterCombo)
@@ -312,7 +335,7 @@ class AgentReviewPanel(
         refsTable.rowSorter = sorter
 
         refsTable.selectionModel.addListSelectionListener { e ->
-            if (!e.valueIsAdjusting) {
+            if (!e.valueIsAdjusting && !suppressingSelectionEvents) {
                 val ref = selectedRef()
                 syncReworkNotesForSelection(ref)
                 updateQuickButtons()
@@ -363,15 +386,20 @@ class AgentReviewPanel(
                 addActionListener { runConfiguredCommand(promptForCommand = true) }
             })
             addSeparator()
-            if (ref.state != ReviewState.APPROVED) {
+            if (ref.state != ReviewState.APPROVED && ref.state != ReviewState.MERGED) {
                 add(JMenuItem("Approve (Queue for Batch Merge)", AllIcons.Actions.Checked).apply {
                     addActionListener { moveSelectedToState(ReviewState.APPROVED) }
+                })
+            }
+            if (ref.state != ReviewState.MERGED) {
+                add(JMenuItem("Mark Merged", AllIcons.Vcs.Merge).apply {
+                    addActionListener { moveSelectedToState(ReviewState.MERGED) }
                 })
             }
             add(JMenuItem("Mark as Needs Rework", AllIcons.Actions.Undo).apply {
                 addActionListener { requestReworkForSelected() }
             })
-            if (ref.state != ReviewState.READY) {
+            if (ref.state != ReviewState.READY && !ref.isMergedIntoBase) {
                 add(JMenuItem("Mark Ready", AllIcons.Actions.Forward).apply {
                     addActionListener { moveSelectedToState(ReviewState.READY) }
                 })
@@ -380,6 +408,12 @@ class AgentReviewPanel(
             if (approvedCount > 0) {
                 add(JMenuItem("Integrate Approved ($approvedCount)...", AllIcons.Vcs.Merge).apply {
                     addActionListener { openBatchIntegrateDialog() }
+                })
+            }
+            val mergedCount = allRefs.count { it.state == ReviewState.MERGED }
+            if (mergedCount > 0) {
+                add(JMenuItem("Clean Up Merged ($mergedCount)...", AllIcons.Actions.GC).apply {
+                    addActionListener { cleanUpMergedRefs() }
                 })
             }
             add(JMenuItem("Promote to Branch...", AllIcons.Vcs.Push).apply {
@@ -453,6 +487,7 @@ class AgentReviewPanel(
         val bannersPanel = JBPanel<JBPanel<*>>().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             add(approvedBanner)
+            add(mergedBanner)
             add(reworkBanner)
             add(warningBanner)
         }
@@ -472,6 +507,7 @@ class AgentReviewPanel(
             add(approveButton)
             add(markReadyButton)
             add(promoteButton)
+            add(deleteRefButton)
         }
 
         val detailsBodySplitter = JBSplitter(true, 0.42f).apply {
@@ -579,6 +615,7 @@ class AgentReviewPanel(
         val ref = selectedRef()
         val hasRef = ref != null
         val approvedCount = allRefs.count { it.state == ReviewState.APPROVED }
+        val mergedCount = allRefs.count { it.state == ReviewState.MERGED }
 
         diffButton.isEnabled = currentDetails != null
         checkoutButton.isEnabled = hasRef
@@ -587,16 +624,22 @@ class AgentReviewPanel(
         runCommandButton.isEnabled = hasRef || currentWorktreeStatus?.exists == true
         val configuredCmd = settings.state.runCommand.trim().ifEmpty { "cargo test" }
         runCommandButton.toolTipText = "Check out the selected ref (if needed) and run '$configuredCmd' in review worktree (configure in Settings → Tools → Agent Review Queue)"
-        approveButton.isVisible = ref == null || ref.state != ReviewState.APPROVED
-        approveButton.isEnabled = ref != null && ref.state != ReviewState.APPROVED
+        approveButton.isVisible = ref == null || (ref.state != ReviewState.APPROVED && ref.state != ReviewState.MERGED)
+        approveButton.isEnabled = ref != null && ref.state != ReviewState.APPROVED && ref.state != ReviewState.MERGED
         reworkButton.isEnabled = hasRef
         reworkButton.text = if (ref?.state == ReviewState.REWORK) "Add Rework Note" else "Needs Rework"
-        markReadyButton.isVisible = ref != null && ref.state != ReviewState.READY
-        markReadyButton.isEnabled = ref != null && ref.state != ReviewState.READY
-        promoteButton.isEnabled = hasRef
+        markReadyButton.isVisible = ref != null && ref.state != ReviewState.READY && !ref.isMergedIntoBase
+        markReadyButton.isEnabled = ref != null && ref.state != ReviewState.READY && !ref.isMergedIntoBase
+        promoteButton.isVisible = ref == null || ref.state != ReviewState.MERGED
+        promoteButton.isEnabled = hasRef && ref?.state != ReviewState.MERGED
+        deleteRefButton.isVisible = ref?.state == ReviewState.MERGED
+        deleteRefButton.isEnabled = ref?.state == ReviewState.MERGED
 
         integrateApprovedButton.text = "Integrate Approved ($approvedCount)..."
         integrateApprovedButton.isEnabled = approvedCount > 0
+        cleanUpMergedButton.text = "Clean Up Merged ($mergedCount)..."
+        cleanUpMergedButton.isVisible = mergedCount > 0
+        cleanUpMergedButton.isEnabled = mergedCount > 0
         updateReworkNotesHeader(ref)
     }
 
@@ -669,26 +712,54 @@ class AgentReviewPanel(
     }
 
     private fun applyFilter(selectRefName: String? = selectedRef()?.localRefName) {
+        val previousRef = selectedRef()
+        val wasTypingInNotes = reworkNotesArea.isFocusOwner
         val filtered = allRefs.filter { currentFilter.matches(it) }
-        tableModel.setRefs(filtered, currentWorktreeStatus?.currentSha)
 
-        if (filtered.isEmpty()) {
+        suppressingSelectionEvents = true
+        try {
+            tableModel.setRefs(filtered, currentWorktreeStatus?.currentSha)
+            if (filtered.isNotEmpty() && refsTable.rowCount > 0) {
+                val viewIdx = if (selectRefName != null) {
+                    val modelIdx = filtered.indexOfFirst { it.localRefName == selectRefName }
+                    if (modelIdx >= 0) refsTable.convertRowIndexToView(modelIdx).takeIf { it >= 0 } ?: 0 else 0
+                } else {
+                    0
+                }
+                val clamped = viewIdx.coerceIn(0, refsTable.rowCount - 1)
+                refsTable.setRowSelectionInterval(clamped, clamped)
+            }
+        } finally {
+            suppressingSelectionEvents = false
+        }
+
+        val newSelected = selectedRef()
+        if (newSelected == null) {
             clearDetails()
             updateQuickButtons()
             return
         }
 
-        val viewIdx = if (selectRefName != null) {
-            val modelIdx = filtered.indexOfFirst { it.localRefName == selectRefName }
-            if (modelIdx >= 0) refsTable.convertRowIndexToView(modelIdx).takeIf { it >= 0 } ?: 0 else 0
+        if (activeDraftSlug != newSelected.slug || !reworkNotesArea.isEnabled) {
+            syncReworkNotesForSelection(newSelected)
         } else {
-            0
+            updateReworkNotesHeader(newSelected)
         }
-        if (refsTable.rowCount > 0) {
-            val clamped = viewIdx.coerceIn(0, refsTable.rowCount - 1)
-            refsTable.setRowSelectionInterval(clamped, clamped)
+
+        val selectionChanged = previousRef == null ||
+            previousRef.localRefName != newSelected.localRefName ||
+            previousRef.commitHash != newSelected.commitHash ||
+            previousRef.state != newSelected.state ||
+            currentDetails?.ref?.localRefName != newSelected.localRefName
+
+        if (selectionChanged) {
+            loadDetailsFor(newSelected)
         }
         updateQuickButtons()
+
+        if (wasTypingInNotes && activeDraftSlug == newSelected.slug && !reworkNotesArea.isFocusOwner) {
+            reworkNotesArea.requestFocusInWindow()
+        }
     }
 
     private fun loadDetailsFor(ref: ReviewRef) {
@@ -696,6 +767,7 @@ class AgentReviewPanel(
         headerTitleLabel.text = "${ref.relativePath}  (${ref.shortHash})"
         headerMetaLabel.text = "Loading diff details..."
         approvedBanner.isVisible = false
+        mergedBanner.isVisible = false
         reworkBanner.isVisible = false
         warningBanner.isVisible = false
 
@@ -733,6 +805,17 @@ class AgentReviewPanel(
         headerMetaLabel.text = "Author: ${ref.authorName} • Updated ${ref.relativeDate} • vs ${details.baseRef} ($statPart)"
 
         approvedBanner.isVisible = ref.state == ReviewState.APPROVED
+
+        if (ref.state == ReviewState.MERGED) {
+            mergedBanner.text = if (ref.isMergedIntoBase) {
+                "Merged into ${details.baseRef} (${ref.remoteRefName}) — safe to delete"
+            } else {
+                "Marked as Merged (${ref.remoteRefName}) — safe to delete"
+            }
+            mergedBanner.isVisible = true
+        } else {
+            mergedBanner.isVisible = false
+        }
 
         if (ref.state == ReviewState.REWORK) {
             val reason = ref.reworkReason?.takeIf { it.isNotBlank() }
@@ -780,6 +863,7 @@ class AgentReviewPanel(
         headerTitleLabel.text = "Select a review ref to inspect"
         headerMetaLabel.text = ""
         approvedBanner.isVisible = false
+        mergedBanner.isVisible = false
         reworkBanner.isVisible = false
         warningBanner.isVisible = false
         commitBodyArea.text = ""
@@ -797,11 +881,13 @@ class AgentReviewPanel(
         val dirtySuffix = if (status.isDirty) " [DIRTY — uncommitted changes]" else ""
         val readyCount = allRefs.count { it.state == ReviewState.READY }
         val approvedCount = allRefs.count { it.state == ReviewState.APPROVED }
+        val mergedCount = allRefs.count { it.state == ReviewState.MERGED }
         val reworkCount = allRefs.count { it.state == ReviewState.REWORK }
         val wipCount = allRefs.count { it.state == ReviewState.WIP }
         val breakdown = buildList {
             add("$readyCount ready")
             if (approvedCount > 0) add("$approvedCount approved")
+            if (mergedCount > 0) add("$mergedCount merged")
             if (reworkCount > 0) add("$reworkCount rework")
             if (wipCount > 0) add("$wipCount wip")
         }.joinToString(", ")
@@ -1501,13 +1587,44 @@ class AgentReviewPanel(
         })
     }
 
+    private fun cleanUpMergedRefs() {
+        val mergedRefs = allRefs.filter { it.state == ReviewState.MERGED }
+        if (mergedRefs.isEmpty()) {
+            Messages.showInfoMessage(project, "No merged review refs to clean up.", "Clean Up Merged")
+            return
+        }
+        deleteRefsInBulk(
+            refs = mergedRefs,
+            dialogTitle = "Clean Up Merged Review Refs",
+            taskTitle = "Deleting ${mergedRefs.size} merged ref(s)...",
+            notificationTitle = "Merged refs cleaned up",
+        )
+    }
+
     private fun deleteApprovedRefsInBulk(refs: List<ReviewRef>) {
+        deleteRefsInBulk(
+            refs = refs,
+            dialogTitle = "Delete Approved Review Refs",
+            taskTitle = "Deleting ${refs.size} approved ref(s)...",
+            notificationTitle = "Approved refs cleaned up",
+        )
+    }
+
+    private fun deleteRefsInBulk(
+        refs: List<ReviewRef>,
+        dialogTitle: String,
+        taskTitle: String,
+        notificationTitle: String,
+    ) {
         val repo = refService.primaryRepository() ?: return
-        val listPreview = refs.joinToString("\n") { "  • ${it.remoteRefName}" }
+        val listPreview = refs.joinToString("\n") { ref ->
+            val note = if (ref.isMergedIntoBase) " (merged into base)" else ""
+            "  • ${ref.remoteRefName}$note"
+        }
         val confirm = Messages.showYesNoDialog(
             project,
             "Delete ${refs.size} remote review ref(s) from ${settings.state.remoteName}?\n\n$listPreview",
-            "Delete Approved Review Refs",
+            dialogTitle,
             "Delete ${refs.size} Ref(s)",
             "Cancel",
             Messages.getWarningIcon(),
@@ -1516,7 +1633,7 @@ class AgentReviewPanel(
 
         ProgressManager.getInstance().run(object : Task.Backgroundable(
             project,
-            "Deleting ${refs.size} approved ref(s)...",
+            taskTitle,
             false,
         ) {
             override fun run(indicator: ProgressIndicator) {
@@ -1526,7 +1643,7 @@ class AgentReviewPanel(
                         if (project.isDisposed) return@invokeLater
                         if (res.success) {
                             notify(
-                                "Approved refs cleaned up",
+                                notificationTitle,
                                 "Deleted ${refs.size} remote review ref(s).",
                                 NotificationType.INFORMATION,
                             )
@@ -1536,7 +1653,7 @@ class AgentReviewPanel(
                         }
                     }
                 } catch (t: Throwable) {
-                    logger.warn("Error deleting approved refs", t)
+                    logger.warn("Error deleting review refs in bulk", t)
                     ApplicationManager.getApplication().invokeLater {
                         if (!project.isDisposed) {
                             Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "Bulk Delete Failed")
@@ -1644,7 +1761,9 @@ class AgentReviewPanel(
         override fun actionPerformed(e: AnActionEvent) = moveSelectedToState(targetState)
         override fun update(e: AnActionEvent) {
             val ref = selectedRef()
-            e.presentation.isEnabled = ref != null && ref.state != targetState
+            e.presentation.isEnabled = ref != null &&
+                ref.state != targetState &&
+                !(ref.isMergedIntoBase && targetState != ReviewState.MERGED)
         }
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
     }
@@ -1759,6 +1878,7 @@ class AgentReviewPanel(
                     val color = when (state) {
                         ReviewState.READY -> JBColor(0x1E7E34, 0x6AAB73)
                         ReviewState.APPROVED -> JBColor(0x0D6EFD, 0x58A6FF)
+                        ReviewState.MERGED -> JBColor(0x6F42C1, 0xA371F7)
                         ReviewState.WIP -> JBColor(0x6C757D, 0x9DA5B4)
                         ReviewState.REWORK -> JBColor(0xD97706, 0xF59E0B)
                         ReviewState.OTHER -> JBColor.GRAY

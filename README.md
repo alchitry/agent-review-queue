@@ -7,14 +7,15 @@ Instead of pushing normal branches (`refs/heads/*`), remote agents push to custo
 ## Features
 
 - **Agent Review Tool Window:** Automatically fetches and prunes `refs/review/*` into `refs/remotes/review/*` using your IDE's configured Git executable, SSH keys, and credential helpers.
-- **State-Aware, Sortable Queue:** Filter by `ready/`, `approved/`, `rework/`, `wip/`, or all states, and click any column header (`State`, `Ref`, `Updated`, `Subject`) to sort.
+- **State-Aware, Sortable Queue:** Filter by `ready/`, `approved/`, `merged/`, `rework/`, `wip/`, or all states, and click any column header (`State`, `Ref`, `Updated`, `Subject`) to sort.
 - **Native Diff Before Checkout:** Inspect all changed files in JetBrains' native Diff Viewer (`origin/main...<ref>`) before checking out any code or triggering a Cargo reload.
 - **Build/Script Change Warnings:** Automatically flags modified build files (`Cargo.toml`, `build.rs`, `.cargo/config.toml`, `Makefile`, `*.sh`, `.github/workflows/*`, etc.) before you run agent code locally.
-- **Persistent Review Worktree:** Checks out any review ref into a dedicated worktree (default `../<repo>-review`) so your main checkout, Cargo `target/`, and RustRover index remain untouched. Open it in a second IDE window or run `cargo test` / `cargo run` directly from the tool window.
-- **Batch Integration & One-Click Triage:**
+- **Persistent Review Worktree:** Checks out any review ref into a dedicated worktree (default `../<repo>-review`) so your main checkout, Cargo `target/`, and RustRover index remain untouched. Clicking **Open Window** or **Run Command** automatically checks out the selected ref first if needed.
+- **Batch Integration, Merged Detection & One-Click Cleanup:**
   - **Approve:** Move reviewed refs to `refs/review/approved/<slug>` to clear your `Ready` inbox.
   - **Integrate Approved (N)...:** Select approved refs and either copy a ready-to-paste **Integrator Agent Prompt**, **Merge Locally in Worktree** onto a single integration branch (with 1-click push and conflict resolution in RustRover), or **Delete Checked Refs** in bulk after your batch PR merges.
-  - **Needs Rework...:** Move refs to `refs/review/rework/<slug>` with optional feedback stored as a lightweight review commit and copy a rework prompt for the agent.
+  - **Merged State & Clean Up Merged (N)...:** Refs whose commits have landed in your base branch are automatically detected as `Merged` on fetch (and squash-merged refs can be moved to `refs/review/merged/<slug>` via **Mark Merged**). Click **Clean Up Merged (N)...** to delete all merged remote refs in one push.
+  - **Needs Rework:** Move refs to `refs/review/rework/<slug>` with optional notes typed in the non-blocking **Rework Notes** box (stored as a lightweight review commit) and copy a rework prompt for the agent.
   - **Promote to Branch:** Push a single reviewed ref to a normal `refs/heads/<branch>` and optionally clean up the review ref.
   - **Push Worktree Tweaks Back / Discard:** Push local worktree commits back to the same `refs/review/...` ref or delete unwanted remote refs.
 - **Desktop Notifications:** Optional IDE balloon notifications when new or updated `ready/*` refs arrive during background polling.

@@ -57,6 +57,20 @@ class ReviewRefService(private val project: Project) {
         val refspec = ReviewRefParser.fetchRefspec(settings.normalizedRefPrefix)
         val rootPath = repo.root.toNioPath()
 
+        // Also refresh the resolved remote base branch (e.g. origin/rust-v2.1.0) in the same round-trip
+        // so refs merged on GitHub automatically flip to Merged right after Fetch.
+        val baseRefspec = remoteBaseFetchRefspec(repo, remote)
+        if (baseRefspec != null) {
+            val combined = GitCliRunner.runNetworkCommand(
+                project = project,
+                workingDir = rootPath,
+                command = GitCommand.FETCH,
+                remoteUrls = remoteUrls(repo, remote),
+                args = listOf("--prune", remote, refspec, baseRefspec),
+            )
+            if (combined.success) return combined
+        }
+
         // Fetch the custom ref namespace with --prune so deleted remote refs are removed locally.
         return GitCliRunner.runNetworkCommand(
             project = project,
@@ -65,6 +79,15 @@ class ReviewRefService(private val project: Project) {
             remoteUrls = remoteUrls(repo, remote),
             args = listOf("--prune", remote, refspec),
         )
+    }
+
+    private fun remoteBaseFetchRefspec(repo: GitRepository, remote: String): String? {
+        val baseRef = resolveBaseRef(repo)
+        val prefix = "$remote/"
+        if (!baseRef.startsWith(prefix)) return null
+        val branch = baseRef.removePrefix(prefix).trim('/')
+        if (branch.isEmpty() || branch.equals("HEAD", ignoreCase = true)) return null
+        return "+refs/heads/$branch:refs/remotes/$remote/$branch"
     }
 
     fun listReviewRefs(repo: GitRepository): List<ReviewRef> {
@@ -83,7 +106,30 @@ class ReviewRefService(private val project: Project) {
             ),
         )
         if (!result.success) return emptyList()
-        return ReviewRefParser.parseForEachRefOutput(result.stdout, remotePrefix, localPrefix)
+        val parsed = ReviewRefParser.parseForEachRefOutput(result.stdout, remotePrefix, localPrefix)
+        if (parsed.isEmpty()) return parsed
+
+        val baseRef = resolveBaseRef(repo)
+        val mergedLocalRefs = findMergedLocalRefs(rootPath, baseRef, localPrefix)
+        return ReviewRefParser.applyMergedRefs(parsed, mergedLocalRefs)
+    }
+
+    private fun findMergedLocalRefs(rootPath: Path, baseRef: String, localPrefix: String): Set<String> {
+        val res = GitCliRunner.runLocal(
+            project,
+            rootPath,
+            listOf(
+                "for-each-ref",
+                "--merged=$baseRef",
+                "--format=%(refname)",
+                localPrefix,
+            ),
+        )
+        if (!res.success || res.stdout.isBlank()) return emptySet()
+        return res.stdout.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
     }
 
     fun resolveBaseRef(repo: GitRepository): String {
@@ -186,12 +232,12 @@ class ReviewRefService(private val project: Project) {
     }
 
     fun moveRefState(repo: GitRepository, ref: ReviewRef, newState: ReviewState): GitExecResult {
-        if (ref.state == newState) {
-            return GitExecResult(0, "", "")
-        }
         val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
         val rootPath = repo.root.toNioPath()
         val targetRemoteRef = ReviewRefParser.buildRemoteRefPath(settings.normalizedRefPrefix, newState, ref.slug)
+        if (ref.remoteRefName == targetRemoteRef) {
+            return GitExecResult(0, "", "")
+        }
 
         val pushRes = GitCliRunner.runNetworkCommand(
             project = project,

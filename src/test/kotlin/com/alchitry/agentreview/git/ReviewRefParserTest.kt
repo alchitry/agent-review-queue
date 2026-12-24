@@ -317,6 +317,93 @@ class ReviewRefParserTest {
         assertTrue(prompt.contains("refs/review/approved/serial-pro"))
         assertTrue(prompt.contains("refs/review/ready/batch-1"))
     }
+
+    @Test
+    fun `detects merged refs explicitly and via git for-each-ref --merged`() {
+        val tempDir = java.nio.file.Files.createTempDirectory("agent-review-merged-test")
+        try {
+            fun runGit(vararg args: String): String {
+                val proc = ProcessBuilder(listOf("git") + args)
+                    .directory(tempDir.toFile())
+                    .redirectErrorStream(true)
+                    .start()
+                val out = proc.inputStream.bufferedReader().readText()
+                val exit = proc.waitFor()
+                assertEquals("git ${args.joinToString(" ")} failed:\n$out", 0, exit)
+                return out
+            }
+
+            runGit("init", "-b", "main")
+            runGit("config", "user.name", "Test Agent")
+            runGit("config", "user.email", "agent@example.com")
+            java.nio.file.Files.writeString(tempDir.resolve("base.txt"), "base\n")
+            runGit("add", "base.txt")
+            runGit("commit", "-m", "Base commit")
+
+            // Feature A: committed on a branch, stored as approved/*, then merged into main
+            runGit("checkout", "-b", "feat-a")
+            java.nio.file.Files.writeString(tempDir.resolve("a.txt"), "feature a\n")
+            runGit("add", "a.txt")
+            runGit("commit", "-m", "Add feature A")
+            val featASha = runGit("rev-parse", "HEAD").trim()
+            runGit("update-ref", "refs/remotes/review/approved/feature-a", featASha)
+
+            // Feature B: unmerged ready/* ref
+            runGit("checkout", "main")
+            runGit("checkout", "-b", "feat-b")
+            java.nio.file.Files.writeString(tempDir.resolve("b.txt"), "feature b\n")
+            runGit("add", "b.txt")
+            runGit("commit", "-m", "Add feature B")
+            val featBSha = runGit("rev-parse", "HEAD").trim()
+            runGit("update-ref", "refs/remotes/review/ready/feature-b", featBSha)
+
+            // Feature C: explicitly moved to merged/* (e.g. squash-merged)
+            runGit("checkout", "main")
+            runGit("checkout", "-b", "feat-c")
+            java.nio.file.Files.writeString(tempDir.resolve("c.txt"), "feature c\n")
+            runGit("add", "c.txt")
+            runGit("commit", "-m", "Add feature C")
+            val featCSha = runGit("rev-parse", "HEAD").trim()
+            runGit("update-ref", "refs/remotes/review/merged/feature-c", featCSha)
+
+            // Merge feature A into main
+            runGit("checkout", "main")
+            runGit("merge", "--no-ff", "feat-a", "-m", "Merge feature A")
+
+            val output = runGit(
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=${ReviewRefParser.buildForEachRefFormat()}",
+                "refs/remotes/review/",
+            )
+            val parsed = ReviewRefParser.parseForEachRefOutput(output, "refs/review/")
+            val mergedRefs = runGit(
+                "for-each-ref",
+                "--merged=main",
+                "--format=%(refname)",
+                "refs/remotes/review/",
+            ).lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
+            val resolved = ReviewRefParser.applyMergedRefs(parsed, mergedRefs).associateBy { it.slug }
+            assertEquals(3, resolved.size)
+
+            val refA = resolved.getValue("feature-a")
+            assertEquals(ReviewState.MERGED, refA.state)
+            assertTrue(refA.isMergedIntoBase)
+            assertEquals("refs/review/approved/feature-a", refA.remoteRefName)
+
+            val refB = resolved.getValue("feature-b")
+            assertEquals(ReviewState.READY, refB.state)
+            assertFalse(refB.isMergedIntoBase)
+
+            val refC = resolved.getValue("feature-c")
+            assertEquals(ReviewState.MERGED, refC.state)
+            assertFalse(refC.isMergedIntoBase)
+            assertEquals("refs/review/merged/feature-c", refC.remoteRefName)
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
 }
 
 
