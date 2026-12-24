@@ -1,9 +1,13 @@
-name: Build & Test Plugin
+name: Build & Release Plugin
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -20,11 +24,122 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run tests and build plugin
-        run: ./gradlew test buildPlugin
+      - name: Run tests, build plugin, and verify structure
+        run: ./gradlew test buildPlugin verifyPluginStructure
+
+      - name: Generate updatePlugins.xml
+        id: metadata
+        run: |
+          VERSION=$(grep '^pluginVersion=' gradle.properties | cut -d'=' -f2- | tr -d '\r')
+          ZIP_NAME="agent-review-queue-${VERSION}.zip"
+          ZIP_PATH="build/distributions/${ZIP_NAME}"
+          if [ ! -f "$ZIP_PATH" ]; then
+            echo "Expected plugin archive not found: $ZIP_PATH" >&2
+            ls -la build/distributions/ >&2
+            exit 1
+          fi
+
+          TAG="v${VERSION}"
+          DOWNLOAD_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${ZIP_NAME}"
+          XML_PATH="build/distributions/updatePlugins.xml"
+
+          python3 - "$ZIP_PATH" "$DOWNLOAD_URL" "$XML_PATH" <<'PY'
+          import io
+          import sys
+          import xml.etree.ElementTree as ET
+          import zipfile
+          from xml.sax.saxutils import escape, quoteattr
+
+          zip_path, download_url, xml_path = sys.argv[1:4]
+          plugin_xml_bytes = None
+          with zipfile.ZipFile(zip_path) as zf:
+              for entry in zf.namelist():
+                  if entry.endswith(".jar"):
+                      with zipfile.ZipFile(io.BytesIO(zf.read(entry))) as jf:
+                          if "META-INF/plugin.xml" in jf.namelist():
+                              plugin_xml_bytes = jf.read("META-INF/plugin.xml")
+                              break
+
+          if plugin_xml_bytes is None:
+              raise SystemExit("META-INF/plugin.xml not found inside plugin archive")
+
+          root = ET.fromstring(plugin_xml_bytes)
+          plugin_id = (root.findtext("id") or "").strip()
+          plugin_name = (root.findtext("name") or "").strip()
+          plugin_version = (root.findtext("version") or "").strip()
+          description = (root.findtext("description") or "").strip()
+          idea_version = root.find("idea-version")
+          since_build = idea_version.attrib.get("since-build", "") if idea_version is not None else ""
+          until_build = idea_version.attrib.get("until-build", "") if idea_version is not None else ""
+          depends = [
+              (el.text or "").strip()
+              for el in root.findall("depends")
+              if (el.text or "").strip() and el.attrib.get("optional") != "true"
+          ]
+
+          if not plugin_id or not plugin_version or not since_build:
+              raise SystemExit("Missing required id, version, or since-build in plugin.xml")
+
+          idea_attrs = f'since-build={quoteattr(since_build)}'
+          if until_build:
+              idea_attrs += f' until-build={quoteattr(until_build)}'
+
+          lines = [
+              '<?xml version="1.0" encoding="UTF-8"?>',
+              '<plugins>',
+              f'  <plugin id={quoteattr(plugin_id)}',
+              f'          url={quoteattr(download_url)}',
+              f'          version={quoteattr(plugin_version)}>',
+              f'    <idea-version {idea_attrs}/>',
+          ]
+          if plugin_name:
+              lines.append(f'    <name>{escape(plugin_name)}</name>')
+          if description:
+              safe_desc = description.replace("]]>", "]]]]><![CDATA[>")
+              lines.append(f'    <description><![CDATA[{safe_desc}]]></description>')
+          for dep in depends:
+              lines.append(f'    <depends>{escape(dep)}</depends>')
+          lines.extend([
+              '  </plugin>',
+              '</plugins>',
+              '',
+          ])
+
+          with open(xml_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines))
+          PY
+
+          cat "$XML_PATH"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "zip_path=$ZIP_PATH" >> "$GITHUB_OUTPUT"
+          echo "xml_path=$XML_PATH" >> "$GITHUB_OUTPUT"
 
       - name: Upload plugin archive
         uses: actions/upload-artifact@v4
         with:
           name: agent-review-queue-plugin
-          path: build/distributions/*.zip
+          path: |
+            build/distributions/*.zip
+            build/distributions/updatePlugins.xml
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.metadata.outputs.tag }}"
+          ZIP_PATH="${{ steps.metadata.outputs.zip_path }}"
+          XML_PATH="${{ steps.metadata.outputs.xml_path }}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_PATH" "$XML_PATH" --clobber
+            gh release edit "$TAG" --latest
+          else
+            gh release create "$TAG" "$ZIP_PATH" "$XML_PATH" \
+              --target "${{ github.sha }}" \
+              --title "$TAG" \
+              --generate-notes \
+              --latest
+          fi
+

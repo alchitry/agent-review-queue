@@ -37,7 +37,21 @@ Instead:
    (Use `refs/review/wip/<slug>` while work is still in progress.)
 ```
 
-## Building & Installing
+## Installing & Automatic Updates
+
+### Option 1: Install & Auto-Update from GitHub (Recommended)
+
+Every push to `main` publishes the latest plugin ZIP and `updatePlugins.xml` to [GitHub Releases](https://github.com/alchitry/agent-review-queue/releases/latest).
+
+1. In RustRover (or any JetBrains IDE), open **Settings → Plugins → ⚙️ → Manage Plugin Repositories...**
+2. Click **+** and add:
+   ```text
+   https://github.com/alchitry/agent-review-queue/releases/latest/download/updatePlugins.xml
+   ```
+3. Click **OK**, switch to the **Marketplace** tab, search for **Agent Review Queue**, and click **Install** (or **Update** if already installed).
+4. Restart RustRover and open the **Agent Review** tool window at the bottom. Future releases will show up automatically in RustRover's normal plugin updates.
+
+### Option 2: Build from Source
 
 Requires **JDK 21**.
 
@@ -52,9 +66,9 @@ Requires **JDK 21**.
 ./gradlew runIde
 ```
 
-To install the built plugin in RustRover:
+To install a locally built ZIP:
 1. Open **Settings → Plugins → ⚙️ → Install Plugin from Disk...**
-2. Select `build/distributions/agent-review-queue-0.1.0.zip`.
+2. Select `build/distributions/agent-review-queue-<version>.zip`.
 3. Restart RustRover and open the **Agent Review** tool window at the bottom.
 
 ## Settings
