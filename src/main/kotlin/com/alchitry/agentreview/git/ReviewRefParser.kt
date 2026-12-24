@@ -346,4 +346,58 @@ object ReviewRefParser {
             }
         }
     }
+
+    fun buildParallelReworkPrompt(
+        remoteName: String,
+        remotePrefix: String,
+        baseRef: String,
+        refs: List<ReviewRef>,
+    ): String {
+        val cleanRemote = remoteName.trim().ifEmpty { "origin" }
+        val cleanBase = baseRef.trim().ifEmpty { "$cleanRemote/main" }
+        val fetchRefs = refs.joinToString(" ") { it.remoteRefName }
+        val claimSpecs = refs.map { ref ->
+            val wipRef = buildRemoteRefPath(remotePrefix, ReviewState.WIP, ref.slug)
+            "${ref.commitHash}:$wipRef :${ref.remoteRefName}"
+        }
+
+        return buildString {
+            appendLine("Process the following ${refs.size} pending rework review ref(s) on `$cleanRemote` (base `$cleanBase`) in parallel using isolated Git worktrees and a shared `CARGO_TARGET_DIR`:")
+            appendLine()
+            for (ref in refs) {
+                val reasonSuffix = ref.reworkReason?.takeIf { it.isNotBlank() }?.let { " — Notes: $it" }.orEmpty()
+                appendLine("- `${ref.remoteRefName}` (`${ref.shortHash}`) — ${ref.subject}$reasonSuffix")
+            }
+            appendLine()
+            appendLine("Steps:")
+            appendLine("1. Fetch `$cleanBase` and all pending rework refs in one command:")
+            appendLine("   `git fetch $cleanRemote && git fetch $cleanRemote $fetchRefs`")
+            appendLine("2. Atomically claim all pending refs to `wip/` in one push (recording each original SHA so a blocked worker can restore `rework/`):")
+            appendLine("   ```bash")
+            appendLine("   git push -f $cleanRemote \\")
+            claimSpecs.forEachIndexed { idx, spec ->
+                val continuation = if (idx < claimSpecs.lastIndex) " \\" else ""
+                appendLine("     $spec$continuation")
+            }
+            appendLine("   ```")
+            appendLine("3. Reuse the warm local Cargo cache and create one isolated detached Git worktree per ref under `/tmp/rework-worktrees/<safe-slug>`:")
+            appendLine("   ```bash")
+            appendLine("   SHARED_TARGET=\"\$(git rev-parse --show-toplevel)/target\"")
+            appendLine("   git worktree prune && mkdir -p /tmp/rework-worktrees")
+            for (ref in refs) {
+                val safeDir = suggestBranchName(ref.slug).replace('/', '-')
+                appendLine("   git worktree add --force --detach \"/tmp/rework-worktrees/$safeDir\" \"${ref.commitHash}\"")
+            }
+            appendLine("   ```")
+            appendLine("4. Launch ALL pending refs concurrently in a single parallel batch of `self` subagents (`Model: \"inherit\"`), passing each worker its `<slug>`, original `<sha>`, worktree path `/tmp/rework-worktrees/<safe-slug>`, and `CARGO_TARGET_DIR=\"\$SHARED_TARGET\"` with these rules:")
+            appendLine("   - Perform ALL file edits, git commands, and Cargo builds strictly inside `/tmp/rework-worktrees/<safe-slug>` (never touch the main repo working tree or other worktrees).")
+            appendLine("   - Always pass `CARGO_TARGET_DIR=\"\$SHARED_TARGET\"` on every `cargo` command so all workers share compiled dependencies cleanly.")
+            appendLine("   - Base branch is `$cleanBase`. Never push to `refs/heads/*`, never open PRs, and never touch `refs/review/approved/*` or `refs/review/merged/*`.")
+            appendLine("   - Read every consecutive `Rework requested:` commit at the tip (`git log -n 5 --stat`), drop those empty note commits (`git reset --soft HEAD~1` each), implement the requested revisions following `AGENTS.md`, and run local verification checks.")
+            appendLine("   - Commit with structured trailers (`Agent:`, `Checks-Passed:`, `Manual-Test:`) and push back: `git push -f $cleanRemote HEAD:${buildRemoteRefPath(remotePrefix, ReviewState.READY, "<slug>")} :${buildRemoteRefPath(remotePrefix, ReviewState.WIP, "<slug>")}`.")
+            appendLine("   - If blocked, restore `<original-sha>:${buildRemoteRefPath(remotePrefix, ReviewState.REWORK, "<slug>")} :${buildRemoteRefPath(remotePrefix, ReviewState.WIP, "<slug>")}` and report why.")
+            appendLine("   - Do not remove the worktree yourself.")
+            append("5. After all workers finish, remove the temporary `/tmp/rework-worktrees/*` worktrees (`git worktree remove --force ... && git worktree prune`) without touching `\"\$SHARED_TARGET\"`, and summarize each ref (fixes made, checks passed, new SHA, or blockers).")
+        }
+    }
 }

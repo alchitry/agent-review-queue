@@ -406,6 +406,57 @@ class ReviewRefParserTest {
             tempDir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `builds parallel rework prompt with shared target dir and isolated worktrees`() {
+        val f = ReviewRefParser.FIELD_SEP
+        val r = ReviewRefParser.RECORD_SEP
+        val output = buildString {
+            append(
+                listOf(
+                    "refs/remotes/review/rework/pin-planner",
+                    "1111111111111111111111111111111111111111",
+                    "1111111",
+                    "Reviewer",
+                    "1766500000",
+                    "2 minutes ago",
+                    "Rework requested: pin-planner",
+                    "Match physical connector layout.\n\nRework-Reason: Match physical connector layout.",
+                ).joinToString(f),
+            )
+            append(r)
+            append('\n')
+            append(
+                listOf(
+                    "refs/remotes/review/rework/serial/pro",
+                    "2222222222222222222222222222222222222222",
+                    "2222222",
+                    "Reviewer",
+                    "1766500100",
+                    "1 minute ago",
+                    "Rework requested: serial/pro",
+                    "",
+                ).joinToString(f),
+            )
+            append(r)
+        }
+
+        val refs = ReviewRefParser.parseForEachRefOutput(output, "refs/review/")
+        val prompt = ReviewRefParser.buildParallelReworkPrompt(
+            remoteName = "origin",
+            remotePrefix = "refs/review/",
+            baseRef = "origin/rust-v2.1.0",
+            refs = refs,
+        )
+
+        assertTrue(prompt.contains("origin/rust-v2.1.0"))
+        assertTrue(prompt.contains("1111111111111111111111111111111111111111:refs/review/wip/pin-planner :refs/review/rework/pin-planner"))
+        assertTrue(prompt.contains("2222222222222222222222222222222222222222:refs/review/wip/serial/pro :refs/review/rework/serial/pro"))
+        assertTrue(prompt.contains("SHARED_TARGET=\"\$(git rev-parse --show-toplevel)/target\""))
+        assertTrue(prompt.contains("CARGO_TARGET_DIR=\"\$SHARED_TARGET\""))
+        assertTrue(prompt.contains("/tmp/rework-worktrees/serial-pro"))
+        assertTrue(prompt.contains("Match physical connector layout."))
+    }
 }
 
 

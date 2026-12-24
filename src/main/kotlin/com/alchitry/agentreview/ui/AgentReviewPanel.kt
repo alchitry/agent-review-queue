@@ -200,6 +200,10 @@ class AgentReviewPanel(
     private val promoteButton = JButton("Promote...", AllIcons.Vcs.Push).apply {
         addActionListener { promoteSelectedToBranch() }
     }
+    private val mergeLocalButton = JButton("Merge Locally", AllIcons.Vcs.Merge).apply {
+        toolTipText = "Merge selected review ref into your current local branch without creating a remote batch branch"
+        addActionListener { mergeSelectedIntoLocalBranch() }
+    }
     private val deleteRefButton = JButton("Delete Ref", AllIcons.Actions.GC).apply {
         toolTipText = "Delete this merged review ref from the remote"
         isVisible = false
@@ -209,6 +213,12 @@ class AgentReviewPanel(
         toolTipText = "Copy an integrator prompt or merge all approved refs into a single batch branch"
         isEnabled = false
         addActionListener { openBatchIntegrateDialog() }
+    }
+    private val reworkAllButton = JButton("Copy Rework All (0)", AllIcons.Actions.Copy).apply {
+        toolTipText = "Copy a ready-to-paste prompt to rework all pending rework/* refs in parallel on your local machine"
+        isVisible = false
+        isEnabled = false
+        addActionListener { copyParallelReworkPrompt() }
     }
     private val cleanUpMergedButton = JButton("Clean Up Merged (0)...", AllIcons.Actions.GC).apply {
         toolTipText = "Delete all merged review refs from the remote in one push"
@@ -288,6 +298,7 @@ class AgentReviewPanel(
             add(RequestReworkAction())
             add(MoveStateAction(ReviewState.READY, "Mark Ready", AllIcons.Actions.Forward))
             add(MoveStateAction(ReviewState.MERGED, "Mark Merged", AllIcons.Vcs.Merge))
+            add(MergeLocalBranchAction())
             add(PromoteBranchAction())
             add(PushWorktreeBackAction())
             add(DiscardRefAction())
@@ -303,6 +314,7 @@ class AgentReviewPanel(
         val toolbarWrapper = JBPanel<JBPanel<*>>(BorderLayout()).apply {
             add(actionToolbar.component, BorderLayout.CENTER)
             val rightPanel = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.RIGHT, 6, 2)).apply {
+                add(reworkAllButton)
                 add(cleanUpMergedButton)
                 add(integrateApprovedButton)
                 add(JBLabel("Filter:"))
@@ -410,10 +422,23 @@ class AgentReviewPanel(
                     addActionListener { openBatchIntegrateDialog() }
                 })
             }
+            val reworkCount = allRefs.count { it.state == ReviewState.REWORK }
+            if (reworkCount > 0) {
+                add(JMenuItem("Copy Rework All ($reworkCount) Prompt", AllIcons.Actions.Copy).apply {
+                    addActionListener { copyParallelReworkPrompt() }
+                })
+            }
             val mergedCount = allRefs.count { it.state == ReviewState.MERGED }
             if (mergedCount > 0) {
                 add(JMenuItem("Clean Up Merged ($mergedCount)...", AllIcons.Actions.GC).apply {
                     addActionListener { cleanUpMergedRefs() }
+                })
+            }
+            if (ref.state != ReviewState.MERGED) {
+                val localBranch = refService.primaryRepository()?.currentBranchName?.takeIf { it.isNotBlank() }
+                val mergeLabel = if (localBranch != null) "Merge into $localBranch..." else "Merge into Local Branch..."
+                add(JMenuItem(mergeLabel, AllIcons.Vcs.Merge).apply {
+                    addActionListener { mergeSelectedIntoLocalBranch() }
                 })
             }
             add(JMenuItem("Promote to Branch...", AllIcons.Vcs.Push).apply {
@@ -506,6 +531,7 @@ class AgentReviewPanel(
             add(runCommandButton)
             add(approveButton)
             add(markReadyButton)
+            add(mergeLocalButton)
             add(promoteButton)
             add(deleteRefButton)
         }
@@ -615,7 +641,9 @@ class AgentReviewPanel(
         val ref = selectedRef()
         val hasRef = ref != null
         val approvedCount = allRefs.count { it.state == ReviewState.APPROVED }
+        val reworkCount = allRefs.count { it.state == ReviewState.REWORK }
         val mergedCount = allRefs.count { it.state == ReviewState.MERGED }
+        val localBranch = refService.primaryRepository()?.currentBranchName?.takeIf { it.isNotBlank() }
 
         diffButton.isEnabled = currentDetails != null
         checkoutButton.isEnabled = hasRef
@@ -630,6 +658,14 @@ class AgentReviewPanel(
         reworkButton.text = if (ref?.state == ReviewState.REWORK) "Add Rework Note" else "Needs Rework"
         markReadyButton.isVisible = ref != null && ref.state != ReviewState.READY && !ref.isMergedIntoBase
         markReadyButton.isEnabled = ref != null && ref.state != ReviewState.READY && !ref.isMergedIntoBase
+        mergeLocalButton.text = if (localBranch != null) "Merge into $localBranch" else "Merge Locally"
+        mergeLocalButton.toolTipText = if (localBranch != null) {
+            "Merge selected review ref into your local '$localBranch' branch without creating a remote branch"
+        } else {
+            "Merge selected review ref into your current local branch (check out a branch first)"
+        }
+        mergeLocalButton.isVisible = ref == null || ref.state != ReviewState.MERGED
+        mergeLocalButton.isEnabled = hasRef && ref?.state != ReviewState.MERGED
         promoteButton.isVisible = ref == null || ref.state != ReviewState.MERGED
         promoteButton.isEnabled = hasRef && ref?.state != ReviewState.MERGED
         deleteRefButton.isVisible = ref?.state == ReviewState.MERGED
@@ -637,6 +673,9 @@ class AgentReviewPanel(
 
         integrateApprovedButton.text = "Integrate Approved ($approvedCount)..."
         integrateApprovedButton.isEnabled = approvedCount > 0
+        reworkAllButton.text = "Copy Rework All ($reworkCount)"
+        reworkAllButton.isVisible = reworkCount > 0
+        reworkAllButton.isEnabled = reworkCount > 0
         cleanUpMergedButton.text = "Clean Up Merged ($mergedCount)..."
         cleanUpMergedButton.isVisible = mergedCount > 0
         cleanUpMergedButton.isEnabled = mergedCount > 0
@@ -1587,6 +1626,157 @@ class AgentReviewPanel(
         })
     }
 
+    private fun mergeSelectedIntoLocalBranch() {
+        val repo = refService.primaryRepository() ?: return
+        val ref = selectedRef() ?: return
+        val branch = repo.currentBranchName?.trim()?.takeIf { it.isNotEmpty() }
+        if (branch == null) {
+            Messages.showErrorDialog(
+                project,
+                "The main repository is currently in a detached HEAD state.\nCheck out a local branch (e.g. rust-v2.1.0) first.",
+                "Merge into Local Branch",
+            )
+            return
+        }
+
+        val confirm = Messages.showYesNoDialog(
+            project,
+            "Merge ${ref.relativePath} (${ref.shortHash}) into your local '$branch' branch?\n\n${ref.subject}\n\nNo remote branch will be created on ${settings.state.remoteName}.",
+            "Merge into Local Branch '$branch'",
+            "Merge into $branch",
+            "Cancel",
+            Messages.getQuestionIcon(),
+        )
+        if (confirm != Messages.YES) return
+
+        ProgressManager.getInstance().run(object : Task.Backgroundable(
+            project,
+            "Merging ${ref.relativePath} into local $branch...",
+            false,
+        ) {
+            override fun run(indicator: ProgressIndicator) {
+                try {
+                    val result = refService.mergeRefIntoLocalBranch(repo, ref)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        if (result.success) {
+                            val notification = NotificationGroupManager.getInstance()
+                                .getNotificationGroup("Agent Review Queue")
+                                .createNotification(
+                                    "Merged into local $branch",
+                                    "Merged ${ref.relativePath} (${ref.shortHash}) into '$branch'.",
+                                    NotificationType.INFORMATION,
+                                )
+                            notification.addAction(
+                                NotificationAction.createSimpleExpiring("Push $branch & Delete Ref") {
+                                    pushLocalBranchAfterMerge(branch, ref)
+                                },
+                            )
+                            notification.addAction(
+                                NotificationAction.createSimpleExpiring("Push $branch Only") {
+                                    pushLocalBranchAfterMerge(branch, null)
+                                },
+                            )
+                            notification.notify(project)
+                            refreshFromLocalAndRemote(fetchRemote = false)
+                        } else if (result.hasConflicts) {
+                            Messages.showWarningDialog(
+                                project,
+                                "Merging ${ref.relativePath} into '$branch' hit conflicts:\n\n${result.output}\n\nResolve them in RustRover's Git panel (or run `git merge --abort`).",
+                                "Merge Conflicts on $branch",
+                            )
+                        } else {
+                            Messages.showErrorDialog(project, result.output, "Local Merge Failed")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error merging review ref into local branch", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "Local Merge Failed")
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    private fun pushLocalBranchAfterMerge(branchName: String, refToDelete: ReviewRef?) {
+        val repo = refService.primaryRepository() ?: return
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+        val taskTitle = if (refToDelete != null) {
+            "Pushing $branchName to $remote and deleting ${refToDelete.relativePath}..."
+        } else {
+            "Pushing $branchName to $remote..."
+        }
+        ProgressManager.getInstance().run(object : Task.Backgroundable(
+            project,
+            taskTitle,
+            false,
+        ) {
+            override fun run(indicator: ProgressIndicator) {
+                try {
+                    val res = refService.pushLocalBranchAndOptionallyDeleteRef(repo, branchName, refToDelete)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (project.isDisposed) return@invokeLater
+                        if (res.success) {
+                            val details = if (refToDelete != null) {
+                                "Pushed '$branchName' to $remote and deleted ${refToDelete.remoteRefName}."
+                            } else {
+                                "Pushed '$branchName' to $remote."
+                            }
+                            notify("Pushed $branchName", details, NotificationType.INFORMATION)
+                            refreshFromLocalAndRemote(fetchRemote = true)
+                        } else {
+                            Messages.showErrorDialog(project, res.errorMessage(), "Push $branchName Failed")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error pushing local branch $branchName", t)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "Push $branchName Failed")
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    private fun copyParallelReworkPrompt() {
+        val repo = refService.primaryRepository() ?: return
+        val reworkRefs = allRefs.filter { it.state == ReviewState.REWORK }
+        if (reworkRefs.isEmpty()) {
+            Messages.showInfoMessage(project, "No refs are currently marked as Needs Rework.", "Copy Rework All Prompt")
+            return
+        }
+
+        ProgressManager.getInstance().run(object : Task.Backgroundable(
+            project,
+            "Building parallel rework prompt...",
+            false,
+        ) {
+            override fun run(indicator: ProgressIndicator) {
+                val baseRef = refService.resolveBaseRef(repo)
+                val prompt = ReviewRefParser.buildParallelReworkPrompt(
+                    remoteName = settings.state.remoteName,
+                    remotePrefix = settings.normalizedRefPrefix,
+                    baseRef = baseRef,
+                    refs = reworkRefs,
+                )
+                ApplicationManager.getApplication().invokeLater {
+                    if (project.isDisposed) return@invokeLater
+                    CopyPasteManager.getInstance().setContents(StringSelection(prompt))
+                    notify(
+                        "Copied parallel rework prompt",
+                        "Prompt for ${reworkRefs.size} rework ref(s) (using shared local Cargo target) copied to clipboard.",
+                        NotificationType.INFORMATION,
+                    )
+                }
+            }
+        })
+    }
+
     private fun cleanUpMergedRefs() {
         val mergedRefs = allRefs.filter { it.state == ReviewState.MERGED }
         if (mergedRefs.isEmpty()) {
@@ -1731,6 +1921,18 @@ class AgentReviewPanel(
             val cmd = settings.state.runCommand.trim().ifEmpty { "cargo test" }
             e.presentation.description = "Check out selected ref (if needed) and run '$cmd' inside the review worktree"
             e.presentation.isEnabled = selectedRef() != null || currentWorktreeStatus?.exists == true
+        }
+        override fun getActionUpdateThread() = ActionUpdateThread.EDT
+    }
+
+    private inner class MergeLocalBranchAction :
+        AnAction("Merge into Local Branch", "Merge selected review ref into your current local branch", AllIcons.Vcs.Merge) {
+        override fun actionPerformed(e: AnActionEvent) = mergeSelectedIntoLocalBranch()
+        override fun update(e: AnActionEvent) {
+            val ref = selectedRef()
+            val localBranch = refService.primaryRepository()?.currentBranchName?.takeIf { it.isNotBlank() }
+            e.presentation.text = if (localBranch != null) "Merge into $localBranch" else "Merge into Local Branch"
+            e.presentation.isEnabled = ref != null && ref.state != ReviewState.MERGED
         }
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
     }

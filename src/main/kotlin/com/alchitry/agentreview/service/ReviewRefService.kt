@@ -8,6 +8,7 @@ import com.alchitry.agentreview.settings.AgentReviewSettings
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.vfs.VfsUtil
 import git4idea.commands.GitCommand
 import git4idea.repo.GitRepository
 import git4idea.repo.GitRepositoryManager
@@ -369,6 +370,98 @@ class ReviewRefService(private val project: Project) {
             remoteUrls = remoteUrls(repo, remote),
             args = listOf(remote, "HEAD:refs/heads/$cleanBranch"),
         )
+    }
+
+    data class LocalMergeResult(
+        val success: Boolean,
+        val branchName: String,
+        val hadUncommittedChanges: Boolean = false,
+        val isDetachedHead: Boolean = false,
+        val hasConflicts: Boolean = false,
+        val output: String = "",
+    )
+
+    fun mergeRefIntoLocalBranch(repo: GitRepository, ref: ReviewRef): LocalMergeResult {
+        val rootPath = repo.root.toNioPath()
+        val branch = repo.currentBranchName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return LocalMergeResult(
+                success = false,
+                branchName = "",
+                isDetachedHead = true,
+                output = "The main repository is currently in a detached HEAD state. Check out a local branch (e.g. rust-v2.1.0) first.",
+            )
+
+        val statusRes = GitCliRunner.runLocal(project, rootPath, listOf("status", "--porcelain"))
+        if (statusRes.success && statusRes.stdout.isNotBlank()) {
+            return LocalMergeResult(
+                success = false,
+                branchName = branch,
+                hadUncommittedChanges = true,
+                output = "Your main working tree on '$branch' has uncommitted changes. Commit, stash, or revert them before merging ${ref.relativePath}.",
+            )
+        }
+
+        val mergeRes = GitCliRunner.runLocal(
+            project,
+            rootPath,
+            listOf(
+                "merge",
+                "-m",
+                "Merge review/${ref.slug}: ${ref.subject}",
+                ref.commitHash,
+            ),
+            timeoutMs = 120_000,
+        )
+
+        VfsUtil.markDirtyAndRefresh(true, true, true, rootPath.toFile())
+        repo.update()
+
+        if (mergeRes.success) {
+            return LocalMergeResult(
+                success = true,
+                branchName = branch,
+                output = mergeRes.stdout.trim(),
+            )
+        }
+
+        val err = mergeRes.errorMessage()
+        val isConflict = err.contains("CONFLICT", ignoreCase = true) ||
+            err.contains("Automatic merge failed", ignoreCase = true)
+        return LocalMergeResult(
+            success = false,
+            branchName = branch,
+            hasConflicts = isConflict,
+            output = err,
+        )
+    }
+
+    fun pushLocalBranchAndOptionallyDeleteRef(
+        repo: GitRepository,
+        branchName: String,
+        refToDelete: ReviewRef?,
+    ): GitExecResult {
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+        val rootPath = repo.root.toNioPath()
+        val cleanBranch = branchName.trim().removePrefix("refs/heads/")
+        val pushArgs = mutableListOf(remote, "HEAD:refs/heads/$cleanBranch")
+        if (refToDelete != null) {
+            pushArgs.add(":${refToDelete.remoteRefName}")
+        }
+
+        val pushRes = GitCliRunner.runNetworkCommand(
+            project = project,
+            workingDir = rootPath,
+            command = GitCommand.PUSH,
+            remoteUrls = remoteUrls(repo, remote),
+            args = pushArgs,
+        )
+        if (pushRes.success) {
+            if (refToDelete != null) {
+                GitCliRunner.runLocal(project, rootPath, listOf("update-ref", "-d", refToDelete.localRefName))
+            }
+            repo.update()
+        }
+        return pushRes
     }
 
     companion object {
