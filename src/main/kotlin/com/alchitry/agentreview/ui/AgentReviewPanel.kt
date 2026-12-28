@@ -107,7 +107,7 @@ class AgentReviewPanel(
     private val settings get() = AgentReviewSettings.getInstance(project)
 
     private var allRefs: List<ReviewRef> = emptyList()
-    private var currentFilter: QueueFilter = QueueFilter.READY
+    private var currentFilter: QueueFilter = QueueFilter.ALL
     private var currentDetails: ReviewDetails? = null
     private var currentWorktreeStatus: WorktreeStatus? = null
     private val reworkDrafts = mutableMapOf<String, String>()
@@ -230,7 +230,7 @@ class AgentReviewPanel(
     private val filterCombo = ComboBox(QueueFilter.entries.toTypedArray()).apply {
         selectedItem = currentFilter
         addActionListener {
-            currentFilter = selectedItem as? QueueFilter ?: QueueFilter.READY
+            currentFilter = selectedItem as? QueueFilter ?: QueueFilter.ALL
             applyFilter()
         }
     }
@@ -1641,7 +1641,7 @@ class AgentReviewPanel(
 
         val confirm = Messages.showYesNoDialog(
             project,
-            "Merge ${ref.relativePath} (${ref.shortHash}) into your local '$branch' branch?\n\n${ref.subject}\n\nNo remote branch will be created on ${settings.state.remoteName}.",
+            "Merge ${ref.relativePath} (${ref.shortHash}) into your local '$branch' branch and mark it as Merged?\n\n${ref.subject}\n\nNo remote branch will be created on ${settings.state.remoteName}.",
             "Merge into Local Branch '$branch'",
             "Merge into $branch",
             "Cancel",
@@ -1657,19 +1657,43 @@ class AgentReviewPanel(
             override fun run(indicator: ProgressIndicator) {
                 try {
                     val result = refService.mergeRefIntoLocalBranch(repo, ref)
+                    val moveRes = if (result.success) {
+                        refService.moveRefState(repo, ref, ReviewState.MERGED)
+                    } else {
+                        null
+                    }
+                    val refForCleanup = if (moveRes?.success == true) {
+                        val remotePrefix = settings.normalizedRefPrefix
+                        val mergedRemote = ReviewRefParser.buildRemoteRefPath(remotePrefix, ReviewState.MERGED, ref.slug)
+                        val mergedLocal = "${ReviewRefParser.localTrackingPrefix(remotePrefix)}merged/${ref.slug}"
+                        ref.copy(
+                            localRefName = mergedLocal,
+                            remoteRefName = mergedRemote,
+                            relativePath = "merged/${ref.slug}",
+                            state = ReviewState.MERGED,
+                        )
+                    } else {
+                        ref
+                    }
+
                     ApplicationManager.getApplication().invokeLater {
                         if (project.isDisposed) return@invokeLater
                         if (result.success) {
+                            val body = if (moveRes?.success == true) {
+                                "Merged ${ref.relativePath} (${ref.shortHash}) into '$branch' and marked as Merged."
+                            } else {
+                                "Merged ${ref.relativePath} (${ref.shortHash}) into '$branch', but failed to move remote ref to merged/: ${moveRes?.errorMessage().orEmpty()}"
+                            }
                             val notification = NotificationGroupManager.getInstance()
                                 .getNotificationGroup("Agent Review Queue")
                                 .createNotification(
                                     "Merged into local $branch",
-                                    "Merged ${ref.relativePath} (${ref.shortHash}) into '$branch'.",
-                                    NotificationType.INFORMATION,
+                                    body,
+                                    if (moveRes?.success == true) NotificationType.INFORMATION else NotificationType.WARNING,
                                 )
                             notification.addAction(
                                 NotificationAction.createSimpleExpiring("Push $branch & Delete Ref") {
-                                    pushLocalBranchAfterMerge(branch, ref)
+                                    pushLocalBranchAfterMerge(branch, refForCleanup)
                                 },
                             )
                             notification.addAction(
