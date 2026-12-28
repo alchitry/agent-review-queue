@@ -47,7 +47,10 @@ import com.intellij.ui.components.JBPanel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.table.JBTable
+import com.intellij.util.Alarm
 import com.intellij.util.ui.JBUI
+import git4idea.repo.GitRepository
+import git4idea.repo.GitRepositoryChangeListener
 import java.awt.BorderLayout
 import java.awt.FlowLayout
 import java.awt.Font
@@ -111,9 +114,18 @@ class AgentReviewPanel(
     private var currentDetails: ReviewDetails? = null
     private var currentWorktreeStatus: WorktreeStatus? = null
     private val reworkDrafts = mutableMapOf<String, String>()
+    private data class PendingLocalMerge(
+        val ref: ReviewRef,
+        val branch: String,
+    )
+
     private var activeDraftSlug: String? = null
     private var updatingNotesProgrammatically = false
     private var suppressingSelectionEvents = false
+    @Volatile
+    private var pendingConflictMerge: PendingLocalMerge? = null
+    private val checkingPendingMerge = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val gitChangeAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, parentDisposable)
 
     private val tableModel = ReviewTableModel()
     private val refsTable = JBTable(tableModel)
@@ -250,6 +262,21 @@ class AgentReviewPanel(
                 }
             }
         }
+
+        project.messageBus.connect(parentDisposable).subscribe(
+            GitRepository.GIT_REPO_CHANGE,
+            GitRepositoryChangeListener {
+                gitChangeAlarm.cancelAllRequests()
+                gitChangeAlarm.addRequest(
+                    {
+                        if (!project.isDisposed) {
+                            handleGitRepositoryChanged()
+                        }
+                    },
+                    400,
+                )
+            },
+        )
 
         refreshFromLocalAndRemote(fetchRemote = false)
     }
@@ -846,10 +873,13 @@ class AgentReviewPanel(
         approvedBanner.isVisible = ref.state == ReviewState.APPROVED
 
         if (ref.state == ReviewState.MERGED) {
-            mergedBanner.text = if (ref.isMergedIntoBase) {
-                "Merged into ${details.baseRef} (${ref.remoteRefName}) — safe to delete"
-            } else {
-                "Marked as Merged (${ref.remoteRefName}) — safe to delete"
+            mergedBanner.text = when {
+                ref.isMergedIntoBase && ref.isMergedLocallyOnly ->
+                    "Merged into local branch (not yet pushed to ${settings.state.remoteName}) (${ref.remoteRefName}) — push when ready"
+                ref.isMergedIntoBase ->
+                    "Merged into ${details.baseRef} (${ref.remoteRefName}) — safe to delete"
+                else ->
+                    "Marked as Merged (${ref.remoteRefName}) — safe to delete"
             }
             mergedBanner.isVisible = true
         } else {
@@ -1704,9 +1734,10 @@ class AgentReviewPanel(
                             notification.notify(project)
                             refreshFromLocalAndRemote(fetchRemote = false)
                         } else if (result.hasConflicts) {
+                            pendingConflictMerge = PendingLocalMerge(ref, branch)
                             Messages.showWarningDialog(
                                 project,
-                                "Merging ${ref.relativePath} into '$branch' hit conflicts:\n\n${result.output}\n\nResolve them in RustRover's Git panel (or run `git merge --abort`).",
+                                "Merging ${ref.relativePath} into '$branch' hit conflicts:\n\n${result.output}\n\nResolve them in RustRover's Git panel and commit the merge (or run `git merge --abort`).\nOnce committed, this ref will automatically be marked as Merged.",
                                 "Merge Conflicts on $branch",
                             )
                         } else {
@@ -1720,6 +1751,90 @@ class AgentReviewPanel(
                             Messages.showErrorDialog(project, t.message ?: t.javaClass.simpleName, "Local Merge Failed")
                         }
                     }
+                }
+            }
+        })
+    }
+
+    private fun handleGitRepositoryChanged() {
+        val repo = refService.primaryRepository() ?: return
+        val pending = pendingConflictMerge
+        if (pending == null) {
+            refreshFromLocalAndRemote(fetchRemote = false)
+            return
+        }
+
+        if (!checkingPendingMerge.compareAndSet(false, true)) return
+
+        ProgressManager.getInstance().run(object : Task.Backgroundable(
+            project,
+            "Checking merge completion for ${pending.ref.relativePath}...",
+            false,
+        ) {
+            override fun run(indicator: ProgressIndicator) {
+                try {
+                    val targetBranchRef = "refs/heads/${pending.branch}"
+                    val isMergedNow = refService.isCommitMergedInto(repo, pending.ref.commitHash, targetBranchRef)
+                    if (isMergedNow) {
+                        pendingConflictMerge = null
+                        val moveRes = refService.moveRefState(repo, pending.ref, ReviewState.MERGED)
+                        val refForCleanup = if (moveRes.success) {
+                            val remotePrefix = settings.normalizedRefPrefix
+                            val mergedRemote = ReviewRefParser.buildRemoteRefPath(remotePrefix, ReviewState.MERGED, pending.ref.slug)
+                            val mergedLocal = "${ReviewRefParser.localTrackingPrefix(remotePrefix)}merged/${pending.ref.slug}"
+                            pending.ref.copy(
+                                localRefName = mergedLocal,
+                                remoteRefName = mergedRemote,
+                                relativePath = "merged/${pending.ref.slug}",
+                                state = ReviewState.MERGED,
+                            )
+                        } else {
+                            pending.ref
+                        }
+
+                        ApplicationManager.getApplication().invokeLater {
+                            if (project.isDisposed) return@invokeLater
+                            val body = if (moveRes.success) {
+                                "Detected completed merge of ${pending.ref.relativePath} (${pending.ref.shortHash}) into '${pending.branch}' and marked it as Merged."
+                            } else {
+                                "Detected completed merge of ${pending.ref.relativePath} into '${pending.branch}', but failed to move remote ref to merged/: ${moveRes.errorMessage()}"
+                            }
+                            val notification = NotificationGroupManager.getInstance()
+                                .getNotificationGroup("Agent Review Queue")
+                                .createNotification(
+                                    "Merged into local ${pending.branch}",
+                                    body,
+                                    if (moveRes.success) NotificationType.INFORMATION else NotificationType.WARNING,
+                                )
+                            notification.addAction(
+                                NotificationAction.createSimpleExpiring("Push ${pending.branch} & Delete Ref") {
+                                    pushLocalBranchAfterMerge(pending.branch, refForCleanup)
+                                },
+                            )
+                            notification.addAction(
+                                NotificationAction.createSimpleExpiring("Push ${pending.branch} Only") {
+                                    pushLocalBranchAfterMerge(pending.branch, null)
+                                },
+                            )
+                            notification.notify(project)
+                            refreshFromLocalAndRemote(fetchRemote = false)
+                        }
+                        return
+                    }
+
+                    if (!refService.isMergeInProgress(repo)) {
+                        // User aborted the merge without committing.
+                        pendingConflictMerge = null
+                    }
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            refreshFromLocalAndRemote(fetchRemote = false)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    logger.warn("Error checking pending conflict merge completion", t)
+                } finally {
+                    checkingPendingMerge.set(false)
                 }
             }
         })
@@ -1832,7 +1947,11 @@ class AgentReviewPanel(
     ) {
         val repo = refService.primaryRepository() ?: return
         val listPreview = refs.joinToString("\n") { ref ->
-            val note = if (ref.isMergedIntoBase) " (merged into base)" else ""
+            val note = when {
+                ref.isMergedIntoBase && ref.isMergedLocallyOnly -> " (merged locally — not pushed yet)"
+                ref.isMergedIntoBase -> " (merged into base)"
+                else -> ""
+            }
             "  • ${ref.remoteRefName}$note"
         }
         val confirm = Messages.showYesNoDialog(

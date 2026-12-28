@@ -125,13 +125,19 @@ object ReviewRefParser {
             }
     }
 
-    fun applyMergedRefs(refs: List<ReviewRef>, mergedLocalRefs: Set<String>): List<ReviewRef> {
-        if (mergedLocalRefs.isEmpty()) return refs
+    fun applyMergedRefs(
+        refs: List<ReviewRef>,
+        mergedRemoteBaseRefs: Set<String>,
+        mergedLocalBranchRefs: Set<String> = emptySet(),
+    ): List<ReviewRef> {
+        if (mergedRemoteBaseRefs.isEmpty() && mergedLocalBranchRefs.isEmpty()) return refs
         return refs.map { ref ->
-            if (ref.localRefName in mergedLocalRefs) {
-                ref.copy(state = ReviewState.MERGED, isMergedIntoBase = true)
-            } else {
-                ref
+            when {
+                ref.localRefName in mergedRemoteBaseRefs ->
+                    ref.copy(state = ReviewState.MERGED, isMergedIntoBase = true, isMergedLocallyOnly = false)
+                ref.localRefName in mergedLocalBranchRefs ->
+                    ref.copy(state = ReviewState.MERGED, isMergedIntoBase = true, isMergedLocallyOnly = true)
+                else -> ref
             }
         }
     }

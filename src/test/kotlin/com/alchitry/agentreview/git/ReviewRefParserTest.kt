@@ -386,21 +386,35 @@ class ReviewRefParserTest {
                 "refs/remotes/review/",
             ).lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
 
-            val resolved = ReviewRefParser.applyMergedRefs(parsed, mergedRefs).associateBy { it.slug }
+            val resolved = ReviewRefParser.applyMergedRefs(
+                refs = parsed,
+                mergedRemoteBaseRefs = emptySet(),
+                mergedLocalBranchRefs = mergedRefs,
+            ).associateBy { it.slug }
             assertEquals(3, resolved.size)
 
-            val refA = resolved.getValue("feature-a")
+            val refALocal = resolved.getValue("feature-a")
+            assertEquals(ReviewState.MERGED, refALocal.state)
+            assertTrue(refALocal.isMergedIntoBase)
+            assertTrue(refALocal.isMergedLocallyOnly)
+            assertEquals("refs/review/approved/feature-a", refALocal.remoteRefName)
+
+            val resolvedRemote = ReviewRefParser.applyMergedRefs(parsed, mergedRefs).associateBy { it.slug }
+            val refA = resolvedRemote.getValue("feature-a")
             assertEquals(ReviewState.MERGED, refA.state)
             assertTrue(refA.isMergedIntoBase)
+            assertFalse(refA.isMergedLocallyOnly)
             assertEquals("refs/review/approved/feature-a", refA.remoteRefName)
 
-            val refB = resolved.getValue("feature-b")
+            val refB = resolvedRemote.getValue("feature-b")
             assertEquals(ReviewState.READY, refB.state)
             assertFalse(refB.isMergedIntoBase)
+            assertFalse(refB.isMergedLocallyOnly)
 
-            val refC = resolved.getValue("feature-c")
+            val refC = resolvedRemote.getValue("feature-c")
             assertEquals(ReviewState.MERGED, refC.state)
             assertFalse(refC.isMergedIntoBase)
+            assertFalse(refC.isMergedLocallyOnly)
             assertEquals("refs/review/merged/feature-c", refC.remoteRefName)
         } finally {
             tempDir.toFile().deleteRecursively()

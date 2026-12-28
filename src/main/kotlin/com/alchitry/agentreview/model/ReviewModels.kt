@@ -31,6 +31,7 @@ data class ReviewRef(
     val body: String,
     val trailers: Map<String, String> = emptyMap(),
     val isMergedIntoBase: Boolean = false,
+    val isMergedLocallyOnly: Boolean = false,
 ) {
     fun trailer(name: String): String? =
         trailers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value

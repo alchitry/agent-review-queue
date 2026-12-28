@@ -111,8 +111,49 @@ class ReviewRefService(private val project: Project) {
         if (parsed.isEmpty()) return parsed
 
         val baseRef = resolveBaseRef(repo)
-        val mergedLocalRefs = findMergedLocalRefs(rootPath, baseRef, localPrefix)
-        return ReviewRefParser.applyMergedRefs(parsed, mergedLocalRefs)
+        val mergedRemoteBase = findMergedLocalRefs(rootPath, baseRef, localPrefix)
+        val localBranchRef = resolveLocalBaseBranchRef(repo, baseRef)
+        val mergedLocalBranch = if (localBranchRef != null) {
+            findMergedLocalRefs(rootPath, localBranchRef, localPrefix)
+        } else {
+            emptySet()
+        }
+        return ReviewRefParser.applyMergedRefs(parsed, mergedRemoteBase, mergedLocalBranch)
+    }
+
+    private fun resolveLocalBaseBranchRef(repo: GitRepository, baseRef: String): String? {
+        val remote = settings.state.remoteName.trim().ifEmpty { "origin" }
+        val prefix = "$remote/"
+        val localBranch = when {
+            baseRef.startsWith(prefix) -> baseRef.removePrefix(prefix).trim('/')
+            else -> repo.currentBranchName?.trim()?.takeIf { it.isNotEmpty() && baseRef == it }
+        } ?: return null
+        if (localBranch.isEmpty() || localBranch.equals("HEAD", ignoreCase = true)) return null
+        val candidate = "refs/heads/$localBranch"
+        val check = GitCliRunner.runLocal(
+            project,
+            repo.root.toNioPath(),
+            listOf("rev-parse", "--verify", "--quiet", candidate),
+        )
+        return if (check.success) candidate else null
+    }
+
+    fun isMergeInProgress(repo: GitRepository): Boolean {
+        val check = GitCliRunner.runLocal(
+            project,
+            repo.root.toNioPath(),
+            listOf("rev-parse", "--verify", "--quiet", "MERGE_HEAD"),
+        )
+        return check.success
+    }
+
+    fun isCommitMergedInto(repo: GitRepository, commitHash: String, targetRef: String): Boolean {
+        val check = GitCliRunner.runLocal(
+            project,
+            repo.root.toNioPath(),
+            listOf("merge-base", "--is-ancestor", commitHash, targetRef),
+        )
+        return check.success
     }
 
     private fun findMergedLocalRefs(rootPath: Path, baseRef: String, localPrefix: String): Set<String> {
