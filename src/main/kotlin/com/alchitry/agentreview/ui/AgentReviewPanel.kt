@@ -521,18 +521,46 @@ class AgentReviewPanel(
 
         filesList.addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
-                if (e.clickCount == 2) {
-                    openDiffForSelected(filesList.selectedValue)
+                if (e.clickCount == 2 && !e.isPopupTrigger) {
+                    val file = fileAtPoint(e) ?: filesList.selectedValue ?: return
+                    openDiffForSelected(file)
                 }
             }
+
+            override fun mousePressed(e: MouseEvent) = maybeShowFileContextMenu(e)
+            override fun mouseReleased(e: MouseEvent) = maybeShowFileContextMenu(e)
         })
         filesList.addKeyListener(object : KeyAdapter() {
             override fun keyPressed(e: KeyEvent) {
                 if (e.keyCode == KeyEvent.VK_ENTER) {
-                    openDiffForSelected(filesList.selectedValue)
+                    val file = filesList.selectedValue ?: return
+                    openDiffForSelected(file)
                 }
             }
         })
+    }
+
+    private fun fileAtPoint(e: MouseEvent): ChangedFile? {
+        val idx = filesList.locationToIndex(e.point)
+        if (idx < 0 || idx >= filesListModel.size()) return null
+        val bounds = filesList.getCellBounds(idx, idx) ?: return null
+        if (!bounds.contains(e.point)) return null
+        filesList.selectedIndex = idx
+        return filesListModel.getElementAt(idx)
+    }
+
+    private fun maybeShowFileContextMenu(e: MouseEvent) {
+        if (!e.isPopupTrigger) return
+        val file = fileAtPoint(e) ?: filesList.selectedValue ?: return
+        val popup = JPopupMenu().apply {
+            add(JMenuItem("Show File Diff (${file.path.substringAfterLast('/')})", AllIcons.Actions.Diff).apply {
+                addActionListener { openDiffForSelected(file) }
+            })
+            add(JMenuItem("Show Full Branch Diff", AllIcons.Actions.Diff).apply {
+                addActionListener { openDiffForSelected(null) }
+            })
+        }
+        popup.show(e.component, e.x, e.y)
     }
 
     private fun buildLayout() {

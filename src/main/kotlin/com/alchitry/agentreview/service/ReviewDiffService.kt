@@ -48,15 +48,20 @@ class ReviewDiffService(private val project: Project) {
             return
         }
 
-        val initialIndex = if (initialFile != null) {
-            details.files.indexOfFirst { it.path == initialFile.path }.coerceAtLeast(0)
+        val targetFiles = if (initialFile != null) {
+            listOf(initialFile)
         } else {
-            0
+            details.files
+        }
+        val taskTitle = if (initialFile != null) {
+            "Loading diff for ${initialFile.displayPath}..."
+        } else {
+            "Loading diff for ${details.ref.relativePath}..."
         }
 
         ProgressManager.getInstance().run(object : Task.Backgroundable(
             project,
-            "Loading diff for ${details.ref.relativePath}...",
+            taskTitle,
             true,
         ) {
             override fun run(indicator: ProgressIndicator) {
@@ -65,9 +70,9 @@ class ReviewDiffService(private val project: Project) {
                     val baseRev = details.mergeBaseSha ?: details.baseRef
                     val headRev = details.ref.commitHash
 
-                    val loaded = details.files.mapIndexed { idx, file ->
+                    val loaded = targetFiles.mapIndexed { idx, file ->
                         indicator.checkCanceled()
-                        indicator.fraction = idx.toDouble() / details.files.size.coerceAtLeast(1)
+                        indicator.fraction = idx.toDouble() / targetFiles.size.coerceAtLeast(1)
                         indicator.text2 = file.displayPath
 
                         val leftText = when (file.status) {
@@ -129,9 +134,12 @@ class ReviewDiffService(private val project: Project) {
                                 )
                             }
 
-                            val chain = SimpleDiffRequestChain(requests)
-                            chain.index = initialIndex
-                            DiffManager.getInstance().showDiff(project, chain, DiffDialogHints.DEFAULT)
+                            if (initialFile != null && requests.size == 1) {
+                                DiffManager.getInstance().showDiff(project, requests.first(), DiffDialogHints.DEFAULT)
+                            } else {
+                                val chain = SimpleDiffRequestChain(requests)
+                                DiffManager.getInstance().showDiff(project, chain, DiffDialogHints.DEFAULT)
+                            }
                         } catch (t: Throwable) {
                             logger.warn("Error opening Agent Review diff viewer", t)
                             Messages.showErrorDialog(
