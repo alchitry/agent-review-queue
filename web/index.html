@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Agent Review Queue — Mobile Git Ref Explorer</title>
+  <meta name="description" content="Explore, diff, and triage custom Git review refs (refs/review/*) on Android and desktop directly via the GitHub API.">
+  <meta name="theme-color" content="#0d1014" id="meta-theme-color">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Review Queue">
+
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="./styles/app.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header id="top-bar" class="top-bar" role="banner">
+      <div class="top-bar-inner">
+        <div class="top-bar-left" id="top-bar-left">
+          <button
+            type="button"
+            id="btn-back"
+            class="icon-btn hidden"
+            aria-label="Back to queue"
+            title="Back"
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15 18l-6-6 6-6"/>
+            </svg>
+          </button>
+          <button
+            type="button"
+            id="btn-repo-picker"
+            class="repo-pill"
+            aria-label="Switch repository"
+          >
+            <img src="./icons/icon.svg" alt="" class="brand-mark" width="22" height="22">
+            <span class="repo-pill-text">
+              <span class="repo-pill-label" id="repo-pill-name">alchitry/Alchitry-Labs-V2</span>
+              <span class="repo-pill-sub" id="repo-pill-sub">refs/review/*</span>
+            </span>
+            <svg class="chevron-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 9l6 6 6-6"/>
+            </svg>
+          </button>
+          <div id="detail-topbar-title" class="detail-topbar-title hidden">
+            <span id="detail-topbar-slug" class="detail-topbar-slug"></span>
+            <span id="detail-topbar-sub" class="detail-topbar-sub"></span>
+          </div>
+        </div>
+
+        <div class="top-bar-actions">
+          <button
+            type="button"
+            id="btn-install-pwa"
+            class="pill-btn hidden"
+            aria-label="Install app to home screen"
+          >
+            Install
+          </button>
+          <button
+            type="button"
+            id="btn-refresh"
+            class="icon-btn"
+            aria-label="Refresh refs"
+            title="Refresh"
+          >
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+              <path d="M21 3v6h-6"/>
+            </svg>
+          </button>
+          <button
+            type="button"
+            id="btn-settings"
+            class="icon-btn"
+            aria-label="Settings and GitHub token"
+            title="Settings"
+          >
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/>
+            </svg>
+            <span id="token-status-dot" class="status-dot hidden" aria-hidden="true"></span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content" class="main-content" role="main">
+      <div class="loading-shell">
+        <div class="spinner" aria-hidden="true"></div>
+        <p>Loading review queue…</p>
+      </div>
+    </main>
+
+    <div id="sheet-root" class="sheet-root hidden" aria-hidden="true"></div>
+    <div id="toast-root" class="toast-root" role="status" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

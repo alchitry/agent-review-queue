@@ -86,3 +86,27 @@ Configure per-project options under **Settings → Tools → Agent Review Queue*
 | Auto-fetch interval | `60` sec | Background polling cadence (`0` disables auto-polling) |
 | Notify on `ready/*` updates | `true` | Show IDE balloon notifications for new/updated ready refs |
 | Delete ref after promote | `true` | Automatically remove remote `refs/review/...` after promoting to a branch |
+
+## Mobile / Android Web App (PWA)
+
+A zero-backend, mobile-first Progressive Web App lives in [`web/`](web/) and deploys automatically to GitHub Pages:
+
+- **URL:** `https://alchitry.github.io/agent-review-queue/`
+- **Install on Android:** Open the URL in Chrome, tap **⋮ → Add to Home screen → Install** (or tap the in-app **Install** button) to run full-screen with Android Back-button navigation.
+- **Public repos work out of the box** in read-only mode (queue filtering, trailer cards, build-file warnings, unified diffs, commit history, and full repository file browsing).
+- **Review actions & private repos:** Open **Settings (⚙️)** and paste a GitHub Fine-grained Personal Access Token scoped to **Contents: Read and write** on your chosen repositories. The token stays strictly in your browser's `localStorage` and talks directly to `api.github.com` to support:
+  - **Approve** (`refs/review/approved/<slug>`)
+  - **Request Rework** with feedback notes (creates the same empty `Rework requested:` / `Rework-Reason:` tip commit as the JetBrains plugin and copies a ready-to-paste Agent Rework Prompt)
+  - **Move State** (`ready`, `approved`, `rework`, `wip`, `merged`), **Promote to Branch**, and **Delete / Clean Up Merged Refs**
+  - **Batch prompts:** 1-tap **Copy Rework All Prompt** and **Copy Integrate Approved Prompt**
+
+### Developing & Testing the Web App Locally
+
+```bash
+# Run web parser & GitHub API unit tests (Node 22+)
+node --test web/test/*.test.js
+
+# Serve locally on http://localhost:8080
+python3 -m http.server -d web 8080
+```
+
