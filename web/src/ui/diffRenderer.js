@@ -1,6 +1,6 @@
 // Mobile-optimized unified diff renderer and full source code viewer.
 
-import { detectLanguage, highlightLine } from '../highlight.js';
+import { detectLanguage, highlightLines, highlightLineWithState } from '../highlight.js';
 import { parseUnifiedPatch } from '../parser.js';
 import { escapeHtml, formatBytes, ICONS, safeExternalUrl } from './dom.js';
 
@@ -22,9 +22,15 @@ export function renderPatchHtml(patch, { filePath = '', wrap = false, blobUrl = 
 
   const lang = detectLanguage(filePath);
   const parts = [`<div class="diff-scroller ${wrap ? 'is-wrapped' : ''}"><table class="diff-table" role="presentation"><tbody>`];
+  // Track old/new multi-line parser states separately within each hunk so deleted
+  // lines cannot leak unclosed block comments into added lines (or vice versa).
+  let oldState = null;
+  let newState = null;
 
   for (const row of rows) {
     if (row.type === 'hunk') {
+      oldState = null;
+      newState = null;
       parts.push(
         `<tr class="diff-row diff-hunk"><td class="diff-ln" colspan="2">@@</td><td class="diff-sign"></td><td class="diff-code">${escapeHtml(row.text)}</td></tr>`
       );
@@ -42,7 +48,22 @@ export function renderPatchHtml(patch, { filePath = '', wrap = false, blobUrl = 
     const sign = row.type === 'add' ? '+' : row.type === 'del' ? '−' : ' ';
     const oldCol = row.oldLine ?? '';
     const newCol = row.newLine ?? '';
-    const highlighted = highlightLine(row.text, lang);
+
+    let highlighted;
+    if (row.type === 'del') {
+      const res = highlightLineWithState(row.text, lang, oldState);
+      highlighted = res.html;
+      oldState = res.state;
+    } else if (row.type === 'add') {
+      const res = highlightLineWithState(row.text, lang, newState);
+      highlighted = res.html;
+      newState = res.state;
+    } else {
+      const res = highlightLineWithState(row.text, lang, newState);
+      highlighted = res.html;
+      oldState = res.state;
+      newState = res.state;
+    }
 
     parts.push(
       `<tr class="diff-row ${cls}">` +
@@ -94,12 +115,12 @@ export function renderFileViewerHtml(fileData, { wrap = false } = {}) {
   const maxLines = 4000;
   const truncated = lines.length > maxLines;
   const visibleLines = truncated ? lines.slice(0, maxLines) : lines;
+  const highlightedLines = highlightLines(visibleLines, lang);
 
   const parts = [`<div class="code-scroller ${wrap ? 'is-wrapped' : ''}"><table class="code-table" role="presentation"><tbody>`];
-  for (let i = 0; i < visibleLines.length; i++) {
-    const highlighted = highlightLine(visibleLines[i], lang);
+  for (let i = 0; i < highlightedLines.length; i++) {
     parts.push(
-      `<tr class="code-row"><td class="code-ln">${i + 1}</td><td class="code-text">${highlighted || ' '}</td></tr>`
+      `<tr class="code-row"><td class="code-ln">${i + 1}</td><td class="code-text">${highlightedLines[i] || ' '}</td></tr>`
     );
   }
   parts.push('</tbody></table></div>');

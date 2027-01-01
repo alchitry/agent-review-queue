@@ -1,4 +1,4 @@
-const CACHE_NAME = 'arq-shell-v1';
+const CACHE_NAME = 'arq-shell-v2';
 
 const SHELL_ASSETS = [
   './',

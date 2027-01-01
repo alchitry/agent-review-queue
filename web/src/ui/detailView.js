@@ -1,5 +1,6 @@
 // Ref Detail View: Overview, Changes (unified diffs), Commits, and Full Tree/File Explorer.
 
+import { detectLanguage, languageDisplayName } from '../highlight.js';
 import { encodePathSegments, getTrailer } from '../parser.js';
 import { getToken } from '../storage.js';
 import { renderFileViewerHtml, renderPatchHtml } from './diffRenderer.js';
@@ -760,6 +761,7 @@ function bindFilesEvents(container, callbacks) {
 
 function renderFullFileScreen(container, { activeRepo, ref, viewingFilePath, fileData, fileLoading, fileError, diffWrap, callbacks }) {
   const githubUrl = `https://github.com/${encodeURIComponent(activeRepo.owner)}/${encodeURIComponent(activeRepo.repo)}/blob/${encodeURIComponent(ref.commitHash)}/${encodePathSegments(viewingFilePath)}`;
+  const langLabel = languageDisplayName(detectLanguage(viewingFilePath));
 
   container.innerHTML = `
     <div class="file-viewer-screen">
@@ -767,7 +769,7 @@ function renderFullFileScreen(container, { activeRepo, ref, viewingFilePath, fil
         <button type="button" class="tool-chip" id="btn-close-file-viewer">← Back</button>
         <div class="file-viewer-title-wrap">
           <h1 class="file-viewer-path">${escapeHtml(viewingFilePath)}</h1>
-          <span class="file-viewer-sub">@ <code>${escapeHtml(ref.shortHash)}</code>${fileData ? ` · ${escapeHtml(formatBytes(fileData.size))}` : ''}</span>
+          <span class="file-viewer-sub">@ <code>${escapeHtml(ref.shortHash)}</code>${fileData ? ` · ${escapeHtml(formatBytes(fileData.size))}` : ''}${langLabel ? ` · ${escapeHtml(langLabel)}` : ''}</span>
         </div>
       </div>
 
