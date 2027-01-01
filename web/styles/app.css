@@ -52,12 +52,17 @@
   --diff-hunk-ink: #82b8f5;
 
   --tok-kw: #6cb4ff;
-  --tok-string: #65d6a0;
-  --tok-number: #f0ab48;
-  --tok-type: #56cde0;
+  --tok-module: #f2ab3c;
+  --tok-decl: #4ec9e8;
+  --tok-type: #7cd4e8;
+  --tok-fn: #3dd6a5;
+  --tok-const: #f58a78;
+  --tok-string: #7fd97a;
+  --tok-number: #f0b35e;
   --tok-comment: #6c798c;
-  --tok-meta: #f0955a;
+  --tok-meta: #f2935c;
   --tok-key: #9cc6f8;
+  --tok-op: #8fa0b5;
 }
 
 [data-theme='light'] {
@@ -111,12 +116,17 @@
   --diff-hunk-ink: #1b5fb0;
 
   --tok-kw: #1558b0;
-  --tok-string: #0f764a;
-  --tok-number: #b45309;
+  --tok-module: #b45d05;
+  --tok-decl: #0b6e8a;
   --tok-type: #0e7490;
+  --tok-fn: #0b7c56;
+  --tok-const: #b83b28;
+  --tok-string: #23782c;
+  --tok-number: #a85b08;
   --tok-comment: #6b7280;
-  --tok-meta: #b85116;
+  --tok-meta: #b84c14;
   --tok-key: #1e4d8c;
+  --tok-op: #5c6878;
 }
 
 /* Base Reset */
@@ -1560,12 +1570,17 @@ a {
 
 /* Syntax Tokens */
 .tok-kw { color: var(--tok-kw); }
+.tok-module { color: var(--tok-module); font-weight: 500; }
+.tok-decl { color: var(--tok-decl); }
+.tok-type { color: var(--tok-type); }
+.tok-fn { color: var(--tok-fn); }
+.tok-const { color: var(--tok-const); }
 .tok-string { color: var(--tok-string); }
 .tok-number { color: var(--tok-number); }
-.tok-type { color: var(--tok-type); }
 .tok-comment { color: var(--tok-comment); font-style: italic; }
 .tok-meta { color: var(--tok-meta); }
 .tok-key { color: var(--tok-key); }
+.tok-op { color: var(--tok-op); }
 
 /* Commits Tab */
 .commits-list {

@@ -163,7 +163,7 @@ test('parseRepoInput, suggestBranchName, and ref URL encoding work cleanly', () 
 
 test('syntax highlighter safely escapes HTML special chars', () => {
   assert.equal(detectLanguage('crates/gui/src/lib.rs'), 'rust');
-  assert.equal(detectLanguage('hdl/top.luc'), 'hdl');
+  assert.equal(detectLanguage('hdl/top.luc'), 'lucid');
   const html = highlightLine('let x = "<script>alert(1)</script>"; // ok', 'rust');
   assert.equal(html.includes('<script>'), false);
   assert.equal(html.includes('&lt;script&gt;'), true);
